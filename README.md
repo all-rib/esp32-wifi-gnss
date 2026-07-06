@@ -3,14 +3,14 @@
 ESP-IDF SoftAP with GNSS read and mock-input endpoints:
 
 ```text
-GET  http://192.168.1.1/stream
-GET  http://192.168.1.1/view
-GET  http://192.168.1.1/log
-POST http://192.168.1.1/write
-POST http://192.168.1.1/flash
-GET  http://192.168.1.1/flash/status
-POST http://192.168.1.1/flash/confirm
-POST http://192.168.1.1/flash/rollback
+GET  http://192.168.4.1/stream
+GET  http://192.168.4.1/view
+GET  http://192.168.4.1/log
+POST http://192.168.4.1/write
+POST http://192.168.4.1/flash
+GET  http://192.168.4.1/flash/status
+POST http://192.168.4.1/flash/confirm
+POST http://192.168.4.1/flash/rollback
 ```
 
 The implementation is reduced from the ESP-IDF `wifi/getting_started/softAP`
@@ -63,7 +63,7 @@ instead of accumulating a backlog.
 
 ## GNSS input
 
-UART2 reads the external GNSS antenna on the same pins as the reference bridge:
+UART2 reads the external UART device on the same pins as the reference bridge:
 
 ```text
 UART2 TX: GPIO17
@@ -76,7 +76,7 @@ launches the steady-state UART reader and starts the filter timer. The filter
 pairs each valid GGA sentence with the following valid RMC sentence and ranks
 pairs by the GGA HDOP value. Every `500 ms` by default, it publishes the best
 new pair seen in that window. A window without a new valid pair publishes
-nothing, so a `1 Hz` antenna still produces at most `1 Hz` output.
+nothing, so a `1 Hz` device still produces at most `1 Hz` output.
 
 The publication queue has length one and intentionally overwrites stale data.
 The HTTP dispatcher fans that newest value out to both stream workers, so one
@@ -88,21 +88,21 @@ client cannot consume data that another client still needs.
 UART2 continues to be drained to avoid a hardware-buffer overflow, but its
 bytes are ignored. Uploaded bytes pass through the same checksum validation,
 GGA/RMC pairing, timer-based HDOP filter, and latest-value publication queue as
-antenna bytes. When the upload ends, the best remaining uploaded candidate is
+device bytes. When the upload ends, the best remaining uploaded candidate is
 published before UART2 parser ownership resumes.
 
 ESP-IDF's HTTP server does not support chunked request bodies. Upload a finite
 mock file so curl sends a `Content-Length` header:
 
 ```sh
-curl --data-binary @mock.nmea http://192.168.1.1/write
+curl --data-binary @mock.nmea http://192.168.4.1/write
 ```
 
-For a replay closer to a `4800`-baud antenna, limit the upload to roughly
+For a replay closer to a `4800`-baud device, limit the upload to roughly
 `480` bytes per second:
 
 ```sh
-curl --limit-rate 480 --data-binary @mock.nmea http://192.168.1.1/write
+curl --limit-rate 480 --data-binary @mock.nmea http://192.168.4.1/write
 ```
 
 Keep one `/stream` request open in another terminal to observe the selected
@@ -114,22 +114,22 @@ output. A second simultaneous `/write` request receives `409 Conflict`.
 its normal network for the duration of the upload. On a bench where GPIO16
 (UART2 RX) is wired directly to the same USB-serial adapter used for
 flashing/console (`/dev/ttyUSB0` by default), a mock route can instead be
-fed straight into the real antenna line, with no Wi-Fi involved:
+fed straight into the real device line, with no Wi-Fi involved:
 
 ```sh
-git/public/Smainex/AgroLine/unity-gps/tools/mock_gps_serial.sh \
+path/to/mock_gps_serial.sh \
     -p /dev/ttyUSB0 -f 10 -y \
-    git/public/Smainex/AgroLine/unity-gps/tools/teste.gps
+    path/to/route.gps
 ```
 
-This is genuinely indistinguishable from a real antenna to the firmware:
+This is genuinely indistinguishable from a real device to the firmware:
 bytes land on UART2 RX and go through the normal `gnss_init_task` baud scan,
 `nmea_parser_feed()`, GGA/RMC pairing, and HDOP filter — none of the `/write`
 override machinery in `http_stream.c` is involved. Match `-p`'s baud to one
 of `UART2_BAUD_SCAN_RATES` in `gnss.c` (`mock_gps_serial.sh` defaults to
 `115200`, the fastest of the six); the scanner cycles through all of them
 every ~4.15 s and will lock onto whichever rate the script is actually
-writing at. No antenna needs to be connected for this path — the scan loop
+writing at. No device needs to be connected for this path — the scan loop
 runs forever in its own task regardless, and SoftAP/HTTP startup never waits
 on it.
 
@@ -172,7 +172,7 @@ make build
 sha256=$(sha256sum build/esp32_wifi_stream.bin | awk '{print $1}')
 curl -H "X-Firmware-SHA256: $sha256" \
      --data-binary @build/esp32_wifi_stream.bin \
-     http://192.168.1.1/flash
+     http://192.168.4.1/flash
 ```
 
 Upload only `build/esp32_wifi_stream.bin` to `/flash`. It is the bootable
@@ -183,8 +183,8 @@ The ESP32 writes the inactive OTA slot and reboots into it. Reconnect to its
 Wi-Fi network and confirm the new image within `60` seconds:
 
 ```sh
-curl http://192.168.1.1/flash/status
-curl -X POST http://192.168.1.1/flash/confirm
+curl http://192.168.4.1/flash/status
+curl -X POST http://192.168.4.1/flash/confirm
 ```
 
 If confirmation does not arrive, the ESP32 reboots and ESP-IDF's bootloader
@@ -211,7 +211,7 @@ firmware.
 A working OTA image can also request an immediate rollback:
 
 ```sh
-curl -X POST http://192.168.1.1/flash/rollback
+curl -X POST http://192.168.4.1/flash/rollback
 ```
 
 If remote recovery is unavailable, connect USB and erase only the OTA
@@ -253,6 +253,64 @@ make flash PORT=/dev/ttyUSB1
 make monitor PORT=/dev/ttyUSB1 BAUD=115200
 ```
 
+### Single merged image (simplest)
+
+A factory flash actually needs four pieces written at four fixed flash
+offsets: the bootloader, the partition table, the OTA selection data, and the
+application image. `make merge-bin` flattens all four into one image,
+`build/merged-binary.bin`, with everything already placed at the right offset
+inside it, so the whole device image is written starting at a single address,
+`0x0`:
+
+```sh
+make merge-bin
+make flash-merged PORT=/dev/ttyUSB1
+```
+
+`make flash-merged` depends on `merge-bin` and runs the equivalent manual
+command for you:
+
+```sh
+esptool.py --chip esp32 -p /dev/ttyUSB1 write-flash 0x0 build/merged-binary.bin
+```
+
+This is the simplest path: one file, one address, one write.
+
+### Four separate images (manual)
+
+`make flash` writes the same four pieces individually, in one `esptool`
+session, instead of one pre-merged image. Each piece has a fixed address that
+must match the project's partition table and ESP-IDF's bootloader offset:
+
+| Piece | File | Address |
+| --- | --- | --- |
+| Bootloader | `build/bootloader/bootloader.bin` | `0x1000` |
+| Partition table | `build/partition_table/partition-table.bin` | `0x8000` |
+| OTA selection data | `build/ota_data_initial.bin` | `0xd000` |
+| Application image | `build/esp32_wifi_stream.bin` | `0x10000` |
+
+The equivalent manual `esptool.py` invocation writes all four offsets in one
+call:
+
+```sh
+esptool.py --chip esp32 -p /dev/ttyUSB1 write-flash \
+    0x1000  build/bootloader/bootloader.bin \
+    0x8000  build/partition_table/partition-table.bin \
+    0xd000  build/ota_data_initial.bin \
+    0x10000 build/esp32_wifi_stream.bin
+```
+
+Use this form when re-flashing only one piece (for example, just the app
+image after a code change while keeping the existing partition table and OTA
+state):
+
+```sh
+esptool.py --chip esp32 -p /dev/ttyUSB1 write-flash 0x10000 build/esp32_wifi_stream.bin
+```
+
+`build/flasher_args.json` always lists the current build's exact files and
+offsets if the partition table or bootloader size ever changes.
+
 Run `make help` to list wrapper targets. The project currently builds for the
 classic `esp32` target.
 
@@ -269,8 +327,8 @@ The full test needs:
 
 ```text
 USB UART: /dev/ttyUSB0-99 or /dev/ttyACM0-99
-SoftAP:   AgroLine-GNSS / agroline123 by default
-HTTP:     http://192.168.1.1/flash
+SoftAP:   esp32-stream / esp32stream by default
+HTTP:     http://192.168.4.1/flash
 ```
 
 Build the two test images without touching hardware:
@@ -284,6 +342,22 @@ Run only the local UART portion, stopping before Wi-Fi/OTA:
 ```sh
 make test-hardware-boot
 ```
+
+Verify the device over Wi-Fi without performing an OTA update. This flashes
+the factory image, connects the host to the ESP32 AP, and confirms the device
+is emitting NMEA:
+
+```sh
+make test-hardware-wifi
+```
+
+The `GNSS WiFi` step passes when `GET /log` replays the firmware's
+`UART2 locked at <N> baud` line, which is printed for any checksum-valid NMEA
+sentence, so a device with **no fix yet still passes**. If `GET /stream`
+additionally carries data — which only happens once the device has a real
+positional fix — the step notes that as a bonus. This is the `--skip-ota` path
+of the runner (`test-hardware-boot` now also passes `--skip-wifi` to keep its
+UART-only meaning).
 
 Run the full test when the host can be moved to the ESP32 Wi-Fi network:
 
@@ -322,8 +396,8 @@ real GNSS: warning (no GNSS data available)
 ```
 
 By default the full target stops the host `wpa_supplicant`/DHCP stack for
-`wlan0`, starts a temporary `wpa_supplicant` for `AgroLine-GNSS`, obtains DHCP,
-and then verifies `http://192.168.1.1/flash/status`. That requires root or
+`wlan0`, starts a temporary `wpa_supplicant` for `esp32-stream`, obtains DHCP,
+and then verifies `http://192.168.4.1/flash/status`. That requires root or
 passwordless `sudo`; if the host is already connected manually, run the Python
 runner with `--no-manage-wifi`.
 
@@ -332,8 +406,8 @@ them with `esptool`. Override the port, HTTP base URL, Wi-Fi interface, or AP
 credentials when needed:
 
 ```sh
-make test-hardware PORT=/dev/ttyUSB1 TEST_BASE_URL=http://192.168.1.1
-make test-hardware TEST_WIFI_IFACE=wlan0 TEST_WIFI_SSID=AgroLine-GNSS TEST_WIFI_PASSWORD=agroline123
+make test-hardware PORT=/dev/ttyUSB1 TEST_BASE_URL=http://192.168.4.1
+make test-hardware TEST_WIFI_IFACE=wlan0 TEST_WIFI_SSID=esp32-stream TEST_WIFI_PASSWORD=esp32stream
 ```
 
 The same runner is exposed through generated Ninja targets:
@@ -348,7 +422,7 @@ ninja -C build hardware-test
 For Ninja, pass runtime overrides through the environment:
 
 ```sh
-ESP_TEST_PORT=/dev/ttyUSB1 ESP_TEST_BASE_URL=http://192.168.1.1 ninja -C build hardware-test
+ESP_TEST_PORT=/dev/ttyUSB1 ESP_TEST_BASE_URL=http://192.168.4.1 ninja -C build hardware-test
 ```
 
 The firmware prints deterministic UART markers:
@@ -419,7 +493,7 @@ Password: esp32stream
 ```
 
 An ignored local `sdkconfig` can override those values. This workspace currently
-uses `AgroLine-GNSS` / `agroline123`, which is why CMake may report a
+uses `esp32-stream` / `esp32stream`, which is why CMake may report a
 default-value mismatch during configuration. The credentials, station count,
 HTTP client count, and GNSS timer window can be changed under
 `ESP32 stream configuration` in `menuconfig`.
@@ -427,7 +501,7 @@ HTTP client count, and GNSS timer window can be changed under
 After connecting to the AP:
 
 ```sh
-curl --no-buffer http://192.168.1.1/stream
+curl --no-buffer http://192.168.4.1/stream
 ```
 
 Open two terminals and run the `curl` command in both to test fan-out. Both

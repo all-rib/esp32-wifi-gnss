@@ -20,6 +20,15 @@ menu "ESP32 stream configuration"
         help
             Channel used by the ESP32 access point.
 
+    config STREAM_AP_IP
+        string "Access point IPv4 address"
+        default "192.168.4.1"
+        help
+            IPv4 address of the ESP32 on its own access point network. The
+            device is also the gateway of that network, and DHCP hands out
+            addresses from the /24 around this value. Must be a valid dotted
+            IPv4 string; an unparseable value aborts at boot.
+
     config STREAM_MAX_STA_CONNECTIONS
         int "Maximum station connections"
         range 1 4
@@ -38,14 +47,52 @@ menu "ESP32 stream configuration"
             the newest selected GNSS packet. Keep this bounded because every
             connected stream owns a FreeRTOS worker task and a socket.
 
-    config GNSS_SELECTION_WINDOW_MS
-        int "GNSS quality selection window in milliseconds"
-        range 100 60000
-        default 500
+    config STREAM_ROUTE_STREAM
+        string "HTTP route: GNSS byte stream"
+        default "/stream"
         help
-            Publish the lowest-HDOP valid GGA/RMC pair received during each
-            fixed timer window. The default 500 ms window allows up to 2 Hz
-            output, but a window with no new valid pair publishes nothing.
+            GET route serving the live GNSS packet stream as
+            application/octet-stream. README examples and
+            tools/hardware_ota_test.py assume the default.
+
+    config STREAM_ROUTE_VIEW
+        string "HTTP route: GNSS browser view"
+        default "/view"
+        help
+            GET route serving the same GNSS bytes as text/plain so a browser
+            renders them inline instead of downloading.
+
+    config STREAM_ROUTE_WRITE
+        string "HTTP route: GNSS mock upload"
+        default "/write"
+        help
+            POST route accepting a mock NMEA body that temporarily overrides
+            the UART2 parser input. README examples and
+            tools/hardware_ota_test.py assume the default.
+
+    config STREAM_ROUTE_LOG
+        string "HTTP route: log ring buffer stream"
+        default "/log"
+        help
+            GET route replaying the ESP_LOG ring buffer and then streaming new
+            log lines. README examples and tools/hardware_ota_test.py assume
+            the default.
+
+    config STREAM_ROUTE_GNSS_LOOPBACK
+        string "HTTP route: UART loopback self-test"
+        default "/gnss/loopback"
+        help
+            GET route running the UART2 hardware loopback test (TX wired to
+            RX). tools/hardware_ota_test.py assumes the default.
+
+    config STREAM_ROUTE_FLASH
+        string "HTTP route: OTA firmware upload"
+        default "/flash"
+        help
+            POST route accepting a firmware image for the inactive OTA slot.
+            The companion routes are derived from this value: <route>/status,
+            <route>/confirm, and <route>/rollback. README examples and
+            tools/hardware_ota_test.py assume the default.
 
     config OTA_CONFIRM_TIMEOUT_SECONDS
         int "OTA confirmation timeout in seconds"

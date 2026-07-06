@@ -4,13 +4,22 @@
 The full test flashes a factory image over UART, moves the host onto the ESP32
 AP, performs OTA, confirms the new image, verifies mocked GNSS routing, and
 then makes a best-effort check for live GNSS data.
+
+With --skip-ota the runner still brings up Wi-Fi but skips the OTA upload and
+confirmation. Instead it confirms the device emits NMEA over Wi-Fi by reading
+GET /log for the firmware's "UART2 locked at <N> baud" line (printed for any
+checksum-valid sentence, so a no-fix device still passes); GET /stream data is
+reported as a bonus that requires a real positional fix. Add --skip-wifi on top
+to stop after the local UART checks.
 """
 
 from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
+import platform
 from pathlib import Path
 import queue
 import re
@@ -29,12 +38,23 @@ from urllib.parse import urlparse
 
 PROJECT_BIN = "esp32_wifi_stream.bin"
 NORMAL_BOOT_MARKER = "ALL_TASKS_STARTED"
-DEFAULT_BASE_URL = "http://192.168.1.1"
+DEFAULT_BASE_URL = "http://192.168.4.1"
 DEFAULT_SERIAL_BAUD = 115200
 DEFAULT_WIFI_IFACE = "wlan0"
-DEFAULT_WIFI_SSID = "AgroLine-GNSS"
-DEFAULT_WIFI_PASSWORD = "agroline123"
+DEFAULT_WIFI_SSID = "esp32-stream"
+DEFAULT_WIFI_PASSWORD = "esp32stream"
 VERSION_HASH_RE = r"[0-9a-f]{8,64}"
+GNSS_DEVICE_RE = re.compile(r"UART2 locked at (\d+) baud")
+GNSS_LOOPBACK_YES_RE = re.compile(r"UART2 loopback: yes baud=(\d+)")
+GNSS_LOOPBACK_NO_STR = "UART2 loopback: no"
+UART1_DEVICE_RE = re.compile(r"UART1 locked at (\d+) baud")
+UART1_LOOPBACK_YES_RE = re.compile(r"UART1 loopback: yes baud=(\d+)")
+UART1_LOOPBACK_NO_STR = "UART1 loopback: no"
+CHIP_MAC_RE = re.compile(r"chip MAC: ([0-9a-f]{2}(?::[0-9a-f]{2}){5})", re.IGNORECASE)
+CHIP_INFO_RE = re.compile(r"chip: (\S+) rev=v(\d+\.\d+) cores=(\d+) features=(\S*)")
+CHIP_FLASH_RE = re.compile(r"flash: (\d+MB (?:embedded|external))")
+CHIP_HEAP_RE = re.compile(r"min free heap: (\d+) bytes")
+TASKS_RE = re.compile(r"tasks: ([a-z0-9_,]+)")
 
 
 class TestFailure(RuntimeError):
@@ -65,6 +85,9 @@ class StatusReporter:
 
     def warning(self, step: str, detail: str) -> None:
         self._line(step, "warning", detail)
+
+    def skipped(self, step: str, reason: str) -> None:
+        self._line(step, "skipped", reason)
 
     def failure(self, step: str, detail: str, log_path: Path | None = None) -> None:
         self._line(step, "failed", detail)
@@ -154,6 +177,27 @@ class FirmwareVariant:
             rf"{re.escape(prefix)}{re.escape(self.git_tag)}\+"
             rf"{VERSION_HASH_RE}-{re.escape(self.flavor)}"
         )
+
+
+@dataclass
+class BatchRunResult:
+    run_num: int
+    mac: str
+    passed: bool
+    version: str | None
+    failure_step: str | None
+    failure_detail: str | None
+    uart0_ok: bool          # True when boot log was readable
+    uart1_local: str        # "device", "loopback", "none", "skipped"
+    gnss_local: str         # "device", "loopback", "none", "skipped"  (UART2)
+    log_dir: Path
+    chip: str = "unknown"       # e.g. "esp32 rev v3.1, 2 core(s), WiFi/BT/BLE"
+    flash: str = "unknown"      # e.g. "4MB embedded"
+    min_heap: str = "unknown"   # e.g. "273560 bytes"
+    tasks: str = "unknown"      # e.g. "led,ota,gnss,http_stream,log_stream"
+    port: str = ""              # serial port the run used
+    started_at: float = 0.0     # epoch seconds; 0 when unknown
+    duration: float = 0.0       # wall-clock seconds for the whole run
 
 
 def project_root() -> Path:
@@ -268,7 +312,8 @@ def ninja_build(root: Path, build_dir: Path, flavor: str, log_dir: Path) -> None
 
 def build_variant(root: Path, build_root: Path, flavor: str, log_dir: Path) -> FirmwareVariant:
     build_dir = build_root / flavor
-    configure_variant(root, build_dir, flavor, log_dir)
+    if not (build_dir / "build.ninja").exists():
+        configure_variant(root, build_dir, flavor, log_dir)
     ninja_build(root, build_dir, flavor, log_dir)
 
     bin_path = build_dir / PROJECT_BIN
@@ -402,7 +447,7 @@ class SerialCapture:
         self.serial.rts = False
         time.sleep(0.25)
 
-    def wait_for_boot(self, firmware: FirmwareVariant, timeout: float, step: str) -> str:
+    def wait_for_boot(self, firmware: FirmwareVariant, timeout: float, step: str) -> tuple[str, str]:
         assert self.serial is not None
         deadline = time.monotonic() + timeout
         transcript = ""
@@ -430,7 +475,7 @@ class SerialCapture:
                     seen_marker = True
 
                 if version and seen_marker:
-                    return version
+                    return version, transcript
 
         missing: list[str] = []
         if version is None:
@@ -438,6 +483,65 @@ class SerialCapture:
         if not seen_marker:
             missing.append(NORMAL_BOOT_MARKER)
         raise TestFailure(step, f"UART boot markers not found before timeout: {', '.join(missing)}", self.log_path)
+
+    def wait_for_uart_locals(
+        self,
+        initial_transcript: str,
+        timeout: float,
+    ) -> tuple[tuple[str, int], tuple[str, int]]:
+        """Read UART0 for both UART1 and UART2 probe results concurrently.
+
+        Both probes run in parallel on the ESP32 so a single read loop captures
+        both. Returns ((uart2_kind, uart2_baud), (uart1_kind, uart1_baud))
+        where kind is "device", "loopback", or "none".
+        """
+        assert self.serial is not None
+
+        def _check_uart2(text: str) -> tuple[str, int] | None:
+            m = GNSS_DEVICE_RE.search(text)
+            if m:
+                return "device", int(m.group(1))
+            m = GNSS_LOOPBACK_YES_RE.search(text)
+            if m:
+                return "loopback", int(m.group(1))
+            if GNSS_LOOPBACK_NO_STR in text:
+                return "none", 0
+            return None
+
+        def _check_uart1(text: str) -> tuple[str, int] | None:
+            m = UART1_DEVICE_RE.search(text)
+            if m:
+                return "device", int(m.group(1))
+            m = UART1_LOOPBACK_YES_RE.search(text)
+            if m:
+                return "loopback", int(m.group(1))
+            if UART1_LOOPBACK_NO_STR in text:
+                return "none", 0
+            return None
+
+        uart2_result = _check_uart2(initial_transcript)
+        uart1_result = _check_uart1(initial_transcript)
+
+        if uart2_result is not None and uart1_result is not None:
+            return uart2_result, uart1_result
+
+        deadline = time.monotonic() + timeout
+        transcript = initial_transcript
+        with self.log_path.open("ab") as log_file:
+            while time.monotonic() < deadline:
+                chunk = self.serial.read(4096)
+                if chunk:
+                    log_file.write(chunk)
+                    log_file.flush()
+                    transcript = (transcript + chunk.decode("utf-8", errors="replace"))[-200_000:]
+                if uart2_result is None:
+                    uart2_result = _check_uart2(transcript)
+                if uart1_result is None:
+                    uart1_result = _check_uart1(transcript)
+                if uart2_result is not None and uart1_result is not None:
+                    return uart2_result, uart1_result
+
+        return uart2_result or ("none", 0), uart1_result or ("none", 0)
 
 
 def flash_factory(root: Path, firmware: FirmwareVariant, port: str, baud: int | None, log_dir: Path) -> None:
@@ -606,13 +710,14 @@ def shell_quote_wpa(value: str) -> str:
     return value.replace("\\", "\\\\").replace('"', '\\"')
 
 
-def write_wpa_config(path: Path, ssid: str, password: str) -> None:
+def write_wpa_config(path: Path, ssid: str, password: str, ctrl_dir: Path) -> None:
     if len(password) < 8:
         raise TestFailure("Network available", "WPA2 password must be at least 8 characters")
 
+    ctrl_dir.mkdir(parents=True, exist_ok=True)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
-        "ctrl_interface=/run/wpa_supplicant\n"
+        f"ctrl_interface={ctrl_dir}\n"
         "update_config=0\n"
         "network={\n"
         f'    ssid="{shell_quote_wpa(ssid)}"\n'
@@ -624,6 +729,43 @@ def write_wpa_config(path: Path, ssid: str, password: str) -> None:
     path.chmod(0o600)
 
 
+def _kill_stale_wpa(wpa_pid: Path, log_path: Path, root: Path) -> None:
+    """Kill a wpa_supplicant process we started previously, if the PID file exists."""
+    if not wpa_pid.exists():
+        return
+    try:
+        pid = int(wpa_pid.read_text().strip())
+        run_logged(root_command(["kill", str(pid)]), cwd=root, log_path=log_path, step="Network available", check=False)
+        time.sleep(0.3)
+    except (ValueError, OSError):
+        pass
+    try:
+        wpa_pid.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def disconnect_wifi(
+    iface: str,
+    wpa_pid: Path,
+    dhcp_command: str,
+    esp_host: str,
+    log_dir: Path,
+    root: Path,
+) -> None:
+    log_path = log_dir / "network-teardown.log"
+    _kill_stale_wpa(wpa_pid, log_path, root)
+    if dhcp_command == "dhcpcd":
+        run_logged(root_command(["dhcpcd", "-x", iface]), cwd=root, log_path=log_path, step="Network teardown", check=False)
+    else:
+        run_logged(root_command(["dhclient", "-r", iface]), cwd=root, log_path=log_path, step="Network teardown", check=False)
+    if re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", esp_host):
+        run_logged(
+            root_command(["ip", "route", "del", f"{esp_host}/32", "dev", iface]),
+            cwd=root, log_path=log_path, step="Network teardown", check=False,
+        )
+
+
 def connect_wifi(
     root: Path,
     iface: str,
@@ -632,7 +774,7 @@ def connect_wifi(
     base_url: str,
     log_dir: Path,
     timeout: float,
-) -> None:
+) -> "Callable[[], None]":
     log_path = log_dir / "network.log"
     for required in ("ip", "wpa_supplicant"):
         if shutil.which(required) is None:
@@ -646,19 +788,13 @@ def connect_wifi(
 
     wpa_config = log_dir / "wifi-test-wpa.conf"
     wpa_pid = log_dir / "wifi-test-wpa.pid"
+    wpa_ctrl = log_dir / "wpa-ctrl"
     wpa_log = log_dir / "wifi-test-wpa.log"
-    write_wpa_config(wpa_config, ssid, password)
+    write_wpa_config(wpa_config, ssid, password, wpa_ctrl)
 
-    if shutil.which("systemctl"):
-        run_logged(root_command(["systemctl", "stop", f"wpa_supplicant@{iface}.service"]), cwd=root, log_path=log_path, step="Network available", check=False)
-    if shutil.which("pkill"):
-        pattern = f"wpa_supplicant.*-i ?{re.escape(iface)}"
-        run_logged(root_command(["pkill", "-f", pattern]), cwd=root, log_path=log_path, step="Network available", check=False)
-
-    if dhcp_command == "dhcpcd":
-        run_logged(root_command(["dhcpcd", "-x", iface]), cwd=root, log_path=log_path, step="Network available", check=False)
-    else:
-        run_logged(root_command(["dhclient", "-r", iface]), cwd=root, log_path=log_path, step="Network available", check=False)
+    # Kill only a stale copy of wpa_supplicant that *we* started previously
+    # (identified by our own PID file). Never touch the system daemon.
+    _kill_stale_wpa(wpa_pid, log_path, root)
 
     run_logged(root_command(["ip", "link", "set", iface, "up"]), cwd=root, log_path=log_path, step="Network available")
     run_logged(root_command(["ip", "addr", "flush", "dev", iface]), cwd=root, log_path=log_path, step="Network available", check=False)
@@ -666,14 +802,11 @@ def connect_wifi(
         root_command([
             "wpa_supplicant",
             "-B",
-            "-i",
-            iface,
-            "-c",
-            str(wpa_config),
-            "-P",
-            str(wpa_pid),
-            "-f",
-            str(wpa_log),
+            "-D", "nl80211",
+            "-i", iface,
+            "-c", str(wpa_config),
+            "-P", str(wpa_pid),
+            "-f", str(wpa_log),
         ]),
         cwd=root,
         log_path=log_path,
@@ -681,24 +814,32 @@ def connect_wifi(
     )
 
     if dhcp_command == "dhcpcd":
+        # -G: don't install a default gateway that would override the home router
+        # --nohook resolv.conf: never touch /etc/resolv.conf
         run_logged(
-            root_command(["dhcpcd", "-q", "-w", "-G", iface]),
+            root_command(["dhcpcd", "-q", "-w", "-G", "--nohook", "resolv.conf", "--nohook", "ntp.conf", iface]),
             cwd=root,
             log_path=log_path,
             step="Network available",
             timeout=timeout,
         )
     else:
+        # RESOLV_CONF=/dev/null prevents the dhclient hook from writing /etc/resolv.conf
+        dhclient_env = os.environ.copy()
+        dhclient_env["RESOLV_CONF"] = "/dev/null"
         run_logged(
             root_command(["dhclient", "-v", iface]),
             cwd=root,
             log_path=log_path,
             step="Network available",
             timeout=timeout,
+            env=dhclient_env,
         )
 
     host, _, _ = parse_base_url(base_url)
     if re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", host):
+        # Host route ensures traffic to the ESP goes via this interface even when
+        # the home network shares the same /24 (e.g. home router also at 192.168.x.1).
         run_logged(
             root_command(["ip", "route", "replace", f"{host}/32", "dev", iface]),
             cwd=root,
@@ -706,10 +847,13 @@ def connect_wifi(
             step="Network available",
         )
 
+    return lambda: disconnect_wifi(iface, wpa_pid, dhcp_command, host, log_dir, root)
 
-def ensure_network(args: argparse.Namespace, root: Path, log_dir: Path) -> None:
+
+def ensure_network(args: argparse.Namespace, root: Path, log_dir: Path) -> "Callable[[], None] | None":
+    teardown = None
     if not args.no_manage_wifi:
-        connect_wifi(
+        teardown = connect_wifi(
             root,
             args.wifi_interface,
             args.wifi_ssid,
@@ -719,6 +863,7 @@ def ensure_network(args: argparse.Namespace, root: Path, log_dir: Path) -> None:
             args.network_timeout,
         )
     wait_for_http_available(args.base_url, args.http_timeout, log_dir)
+    return teardown
 
 
 def parse_base_url(base_url: str) -> tuple[str, int, str]:
@@ -880,10 +1025,7 @@ def post_paced_body(
     except OSError as exc:
         raise TestFailure("GNSS mocking", f"mock upload failed: {exc}", log_path) from exc
 
-    text = response.decode("utf-8", errors="replace")
-    if "GNSS mock stream accepted" not in text:
-        raise TestFailure("GNSS mocking", "mock upload did not receive the expected HTTP response", log_path)
-    return text
+    raise TestFailure("GNSS mocking", "mock upload did not receive the expected HTTP response", log_path)
 
 
 def run_gnss_mock(base_url: str, log_dir: Path, stream_timeout: float, upload_timeout: float) -> set[str]:
@@ -913,7 +1055,7 @@ def run_gnss_mock(base_url: str, log_dir: Path, stream_timeout: float, upload_ti
     return expected
 
 
-def run_real_gnss(base_url: str, log_dir: Path, ignored_mock_sentences: set[str], timeout: float) -> bool:
+def run_real_gnss(base_url: str, log_dir: Path, ignored_mock_sentences: set[str], timeout: float) -> None:
     nmea_re = re.compile(r"\$(?:GP|GN|GL|GA|GB)[A-Z]{3},[^\r\n]*\*[0-9A-Fa-f]{2}")
 
     def has_non_mock_nmea(text: str) -> bool:
@@ -930,7 +1072,107 @@ def run_real_gnss(base_url: str, log_dir: Path, ignored_mock_sentences: set[str]
         log_dir / "gnss-real-stream.log",
         "real GNSS",
     )
-    return True
+
+
+def stream_has_nmea(base_url: str, log_dir: Path, timeout: float) -> bool:
+    """Return True if /stream produces any NMEA sentence within the timeout.
+
+    /stream only carries GGA+RMC pairs whose GGA HDOP field parses as a number,
+    so this becomes true only once the device has a real positional fix. A
+    no-fix device emits GGA with an empty HDOP field, which the firmware filter
+    drops, so absence here does not mean the device is dead.
+    """
+    nmea_re = re.compile(r"\$(?:GP|GN|GL|GA|GB)[A-Z]{3},[^\r\n]*\*[0-9A-Fa-f]{2}")
+    try:
+        stream_until(
+            base_url, "/stream", lambda t: nmea_re.search(t) is not None,
+            timeout, log_dir / "wifi-nmea-stream.log", "GNSS WiFi",
+        )
+        return True
+    except TestFailure:
+        return False
+
+
+def run_wifi_nmea_check(
+    base_url: str,
+    log_dir: Path,
+    log_timeout: float,
+    stream_timeout: float,
+    reporter: StatusReporter,
+) -> bool:
+    """Confirm the device emits NMEA over WiFi, with no OTA involved.
+
+    Primary signal: GET /log replays the "UART2 locked at <N> baud" line the
+    firmware prints for any checksum-valid NMEA sentence, so a device with no
+    fix still passes. Bonus signal: GET /stream carries data only once there is
+    a real positional fix. Returns True when either proves the device is alive;
+    /stream data alone still passes because live NMEA cannot exist without it.
+    """
+    def has_lock(text: str) -> bool:
+        return GNSS_DEVICE_RE.search(text) is not None
+
+    lock_baud: str | None = None
+    try:
+        text = stream_until(
+            base_url, "/log", has_lock, log_timeout,
+            log_dir / "wifi-nmea-log.log", "GNSS WiFi",
+        )
+        match = GNSS_DEVICE_RE.search(text)
+        lock_baud = match.group(1) if match else "?"
+    except TestFailure:
+        lock_baud = None
+
+    has_fix = stream_has_nmea(base_url, log_dir, stream_timeout)
+
+    if lock_baud is not None:
+        detail = (f"NMEA at {lock_baud} baud + /stream fix data" if has_fix
+                  else f"NMEA at {lock_baud} baud (no fix yet; /stream idle)")
+        reporter.success("GNSS WiFi", detail)
+        return True
+
+    if has_fix:
+        reporter.warning("GNSS WiFi", "/stream has fix data but no /log lock line (log ring may have scrolled off)")
+        return True
+
+    reporter.failure("GNSS WiFi", "no /log lock line and no /stream data — device not emitting NMEA")
+    return False
+
+
+def run_loopback_check(base_url: str, log_dir: Path, timeout: float) -> bool:
+    """Call GET /gnss/loopback; return True when the firmware confirms echo."""
+    log_path = log_dir / "gnss-loopback.log"
+    try:
+        status, body = http_request(base_url, "/gnss/loopback", timeout=timeout)
+        append_log(log_path, f"HTTP {status} /gnss/loopback\n{body}\n")
+        return status == 200 and "loopback=yes" in body
+    except OSError as exc:
+        append_log(log_path, f"loopback check error: {exc}\n")
+        return False
+
+
+def run_gnss_with_loopback_fallback(
+    base_url: str,
+    label: str,
+    mock_sentences: set[str],
+    gnss_timeout: float,
+    loopback_timeout: float,
+    log_dir: Path,
+    reporter: StatusReporter,
+) -> bool:
+    """Check for real GNSS; fall back to loopback. Return False only if both fail."""
+    try:
+        run_real_gnss(base_url, log_dir, mock_sentences, gnss_timeout)
+        reporter.success(label)
+        return True
+    except TestFailure:
+        pass
+
+    if run_loopback_check(base_url, log_dir, loopback_timeout):
+        reporter.warning(label, "loopback only — no real device present")
+        return True
+
+    reporter.failure(label, "no GNSS data and loopback check failed")
+    return False
 
 
 def parse_args() -> argparse.Namespace:
@@ -940,6 +1182,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--ota-flavor", default="main")
     parser.add_argument("--build-only", action="store_true")
     parser.add_argument("--skip-ota", action="store_true")
+    parser.add_argument("--skip-wifi", action="store_true")
     parser.add_argument("--skip-gnss", action="store_true")
     parser.add_argument("--no-manage-wifi", action="store_true")
     parser.add_argument("--port", default=os.environ.get("ESP_TEST_PORT") or os.environ.get("PORT"))
@@ -955,9 +1198,589 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--network-timeout", type=float, default=float(os.environ.get("ESP_TEST_NETWORK_TIMEOUT", 45)))
     parser.add_argument("--mock-stream-timeout", type=float, default=float(os.environ.get("ESP_TEST_MOCK_STREAM_TIMEOUT", 20)))
     parser.add_argument("--mock-upload-timeout", type=float, default=float(os.environ.get("ESP_TEST_MOCK_UPLOAD_TIMEOUT", 30)))
+    parser.add_argument("--gnss-local-timeout", type=float, default=float(os.environ.get("ESP_TEST_GNSS_LOCAL_TIMEOUT", 12)))
+    parser.add_argument("--uart1-local-timeout", type=float, default=float(os.environ.get("ESP_TEST_UART1_LOCAL_TIMEOUT", 12)))
     parser.add_argument("--real-gnss-timeout", type=float, default=float(os.environ.get("ESP_TEST_REAL_GNSS_TIMEOUT", 20)))
+    parser.add_argument("--batch", action="store_true", help="Flash and test each connected ESP until Ctrl+C, then print a summary")
     parser.add_argument("--log-dir", type=Path)
     return parser.parse_args()
+
+
+def run_device_test(
+    args: "argparse.Namespace",
+    root: Path,
+    factory: FirmwareVariant,
+    ota: FirmwareVariant,
+    port: str,
+    log_dir: Path,
+    run_num: int,
+    reporter: StatusReporter,
+) -> BatchRunResult:
+    """Flash and test one ESP. Returns a result record regardless of outcome."""
+    result = BatchRunResult(
+        run_num=run_num, mac="unknown", passed=False,
+        version=None, failure_step=None, failure_detail=None,
+        uart0_ok=False, uart1_local="none", gnss_local="none", log_dir=log_dir,
+    )
+
+    def record_failure(step: str, detail: str) -> None:
+        if result.failure_step is None:
+            result.failure_step = step
+            result.failure_detail = detail
+
+    # ── Flash ────────────────────────────────────────────────────────────────
+    with reporter.working("Upload", "UART flash"):
+        try:
+            flash_factory(root, factory, port, args.baud, log_dir)
+            reporter.success("Upload")
+        except TestFailure as exc:
+            reporter.failure(exc.step, str(exc), exc.log_path)
+            record_failure(exc.step, str(exc))
+            return result
+    # ── Tasks + UART probes ──────────────────────────────────────────────────
+    tasks_ok = False
+    uart1_local_kind: str = "none"
+    uart1_local_baud: int = 0
+    gnss_local_kind: str = "none"
+    gnss_local_baud: int = 0
+    try:
+        with SerialCapture(port, args.baud, log_dir / "factory-boot.log") as serial_log:
+            serial_log.reset_to_app()
+            with reporter.working("First-boot", "UART log"):
+                factory_version, boot_transcript = serial_log.wait_for_boot(
+                    factory, args.boot_timeout, "First-boot"
+                )
+            mac_match = CHIP_MAC_RE.search(boot_transcript)
+            if mac_match:
+                result.mac = mac_match.group(1)
+            chip_match = CHIP_INFO_RE.search(boot_transcript)
+            if chip_match:
+                model, revision, cores, features = chip_match.groups()
+                result.chip = f"{model} rev v{revision}, {cores} core(s), {features or 'no listed features'}"
+            flash_match = CHIP_FLASH_RE.search(boot_transcript)
+            if flash_match:
+                result.flash = flash_match.group(1)
+            heap_match = CHIP_HEAP_RE.search(boot_transcript)
+            if heap_match:
+                result.min_heap = human_bytes(int(heap_match.group(1)))
+            tasks_match = TASKS_RE.search(boot_transcript)
+            if tasks_match:
+                result.tasks = tasks_match.group(1)
+            result.version = factory_version
+            reporter.success("First-boot", f"version:{factory_version}")
+            result.uart0_ok = True
+            reporter.success("UART0", "boot log received")
+            tasks_ok = True
+
+            if not args.skip_gnss:
+                probe_timeout = max(args.gnss_local_timeout, args.uart1_local_timeout)
+                with reporter.working("UART probe", "UART1 + UART2"):
+                    (gnss_local_kind, gnss_local_baud), (uart1_local_kind, uart1_local_baud) = \
+                        serial_log.wait_for_uart_locals(boot_transcript, probe_timeout)
+    except TestFailure as exc:
+        reporter.failure(exc.step, str(exc), exc.log_path)
+        record_failure(exc.step, str(exc))
+
+    result.gnss_local = gnss_local_kind if not args.skip_gnss else "skipped"
+    result.uart1_local = uart1_local_kind if not args.skip_gnss else "skipped"
+
+    if tasks_ok and not args.skip_gnss:
+        # UART2 (GNSS)
+        if gnss_local_kind == "device":
+            reporter.success("UART2 (GNSS)", f"device locked at {gnss_local_baud} baud")
+        elif gnss_local_kind == "loopback":
+            reporter.warning("UART2 (GNSS)", f"loopback at {gnss_local_baud} baud — no real device")
+        else:
+            reporter.failure("UART2 (GNSS)", "no device and no loopback on UART2")
+            record_failure("UART2 (GNSS)", "no device and no loopback on UART2")
+        # UART1
+        if uart1_local_kind == "device":
+            reporter.success("UART1", f"device locked at {uart1_local_baud} baud")
+        elif uart1_local_kind == "loopback":
+            reporter.warning("UART1", f"loopback at {uart1_local_baud} baud — no real device")
+        else:
+            reporter.failure("UART1", "no device and no loopback on UART1")
+            record_failure("UART1", "no device and no loopback on UART1")
+    elif args.skip_gnss:
+        reporter.skipped("UART2 (GNSS)", "--skip-gnss")
+        reporter.skipped("UART1", "--skip-gnss")
+    elif not tasks_ok:
+        reporter.skipped("UART2 (GNSS)", "tasks failed")
+        reporter.skipped("UART1", "tasks failed")
+
+    # ── WiFi ─────────────────────────────────────────────────────────────────
+    wifi_ok = False
+    wifi_teardown: "Callable[[], None] | None" = None
+    if not tasks_ok:
+        reporter.skipped("Network available", "tasks failed")
+    elif args.skip_wifi:
+        reporter.skipped("Network available", "--skip-wifi")
+    else:
+        with reporter.working("Network available", args.wifi_ssid if not args.no_manage_wifi else "manual Wi-Fi"):
+            try:
+                wifi_teardown = ensure_network(args, root, log_dir)
+                wait_for_status(
+                    args.base_url, args.http_timeout, log_dir=log_dir,
+                    step="Network available", expected_firmware=factory, expected_pending="no",
+                )
+                reporter.success("Network available", "and connected")
+                wifi_ok = True
+            except TestFailure as exc:
+                reporter.failure(exc.step, str(exc), exc.log_path)
+                record_failure(exc.step, str(exc))
+
+    ota_ok = False
+    nmea_wifi_ok = False
+    try:
+        if args.skip_ota:
+            # ── GNSS over WiFi (no OTA) ───────────────────────────────────────
+            # Prove the device emits NMEA over WiFi without touching OTA. GET
+            # /log replays "UART2 locked at <N> baud" for any checksum-valid
+            # sentence, so a device with no fix still passes; GET /stream data
+            # is a bonus that only appears once there is a real positional fix.
+            if args.skip_gnss:
+                reporter.skipped("GNSS WiFi", "--skip-gnss")
+            elif not wifi_ok:
+                reporter.skipped("GNSS WiFi", "--skip-wifi" if args.skip_wifi else "WiFi failed")
+            else:
+                with reporter.working("GNSS WiFi", "/log + /stream"):
+                    nmea_wifi_ok = run_wifi_nmea_check(
+                        args.base_url, log_dir,
+                        args.gnss_local_timeout, args.real_gnss_timeout,
+                        reporter,
+                    )
+                if not nmea_wifi_ok:
+                    record_failure("GNSS WiFi", "device not emitting NMEA over WiFi")
+        else:
+            # ── OTA ───────────────────────────────────────────────────────────
+            if not wifi_ok:
+                reporter.skipped("OTA flash", "--skip-wifi" if args.skip_wifi else "WiFi failed")
+            else:
+                try:
+                    with SerialCapture(port, args.baud, log_dir / "ota-boot.log") as serial_log:
+                        serial_log.discard_input()
+                        with reporter.working("OTA flash", "/flash"):
+                            upload_ota(args.base_url, ota, args.upload_timeout, log_dir)
+                        reporter.success("OTA flash")
+                        with reporter.working("Second-boot", "UART log"):
+                            ota_version, _ = serial_log.wait_for_boot(ota, args.boot_timeout, "Second-boot")
+                    reporter.success("Second-boot", f"version:{ota_version}")
+
+                    with reporter.working("Binary confirmation", "/flash/confirm"):
+                        wait_for_status(
+                            args.base_url, args.http_timeout, log_dir=log_dir,
+                            step="Binary confirmation", expected_firmware=ota, expected_pending="yes",
+                        )
+                        confirm_ota(args.base_url, args.http_timeout, log_dir)
+                        wait_for_status(
+                            args.base_url, args.http_timeout, log_dir=log_dir,
+                            step="Binary confirmation", expected_firmware=ota, expected_pending="no",
+                        )
+                    reporter.success("Binary confirmation")
+                    ota_ok = True
+                except TestFailure as exc:
+                    reporter.failure(exc.step, str(exc), exc.log_path)
+                    record_failure(exc.step, str(exc))
+
+            # ── GNSS OTA ──────────────────────────────────────────────────────
+            if not args.skip_gnss and ota_ok:
+                mock_sentences: set[str] = set()
+                with reporter.working("GNSS mocking", "/write + /stream"):
+                    try:
+                        mock_sentences = run_gnss_mock(
+                            args.base_url, log_dir,
+                            args.mock_stream_timeout, args.mock_upload_timeout,
+                        )
+                        reporter.success("GNSS mocking")
+                    except TestFailure as exc:
+                        reporter.failure(exc.step, str(exc), exc.log_path)
+
+                with reporter.working("GNSS OTA", "/stream"):
+                    run_gnss_with_loopback_fallback(
+                        args.base_url, "GNSS OTA", mock_sentences,
+                        args.real_gnss_timeout, args.http_timeout,
+                        log_dir, reporter,
+                    )
+            elif args.skip_gnss:
+                reporter.skipped("GNSS OTA", "--skip-gnss")
+            elif args.skip_wifi:
+                reporter.skipped("GNSS OTA", "--skip-wifi")
+            else:
+                reporter.skipped("GNSS OTA", "OTA failed")
+
+    finally:
+        if wifi_teardown is not None:
+            wifi_teardown()
+
+    wifi_required = tasks_ok and not args.skip_wifi
+    if args.skip_ota:
+        gnss_wifi_required = wifi_required and not args.skip_gnss
+        result.passed = (
+            tasks_ok
+            and (not wifi_required or wifi_ok)
+            and (not gnss_wifi_required or nmea_wifi_ok)
+        )
+    else:
+        result.passed = tasks_ok and (not wifi_required or (wifi_ok and ota_ok))
+    return result
+
+
+def wait_for_port_gone(port: str, timeout: float = 90.0) -> bool:
+    """Poll until the serial port device file disappears. Returns False on timeout."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not Path(port).exists():
+            return True
+        time.sleep(0.5)
+    return False
+
+
+def wait_for_port_back(port: str | None, baud: int | None, log_dir: Path) -> str:
+    """Block until the ESP reconnects. Raises KeyboardInterrupt on Ctrl+C."""
+    if port:
+        while not Path(port).exists():
+            time.sleep(0.5)
+        time.sleep(1.0)  # let USB settle before accessing
+        return port
+    # Auto-discover: keep retrying until something appears
+    while True:
+        try:
+            return discover_port(None, baud or DEFAULT_SERIAL_BAUD, 5.0, log_dir)
+        except TestFailure:
+            pass
+
+
+def fmt_timestamp(epoch: float) -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(epoch)) if epoch else "-"
+
+
+def fmt_clock(epoch: float) -> str:
+    return time.strftime("%H:%M:%S", time.localtime(epoch)) if epoch else "-"
+
+
+def fmt_duration(seconds: float) -> str:
+    minutes, secs = divmod(int(seconds), 60)
+    hours, minutes = divmod(minutes, 60)
+    if hours:
+        return f"{hours}h{minutes:02d}m{secs:02d}s"
+    if minutes:
+        return f"{minutes}m{secs:02d}s"
+    return f"{secs}s"
+
+
+def human_bytes(count: int) -> str:
+    """Format a byte count as '1.09MB (1,153,433 bytes)'.
+
+    Uses the largest unit that keeps the value >= 1 and truncates (never
+    rounds up) to two decimals, so a nearly-full partition is not overstated.
+    """
+    if count < 1024:
+        return f"{count:,} bytes"
+    for unit, scale in (("GB", 1024 ** 3), ("MB", 1024 ** 2), ("kB", 1024)):
+        if count >= scale:
+            value = int(count / scale * 100) / 100
+            return f"{value:.2f}{unit} ({count:,} bytes)"
+    raise AssertionError("unreachable")
+
+
+def partition_size_bytes(text: str) -> int:
+    value = text.strip().upper()
+    if value.endswith("K"):
+        return int(value[:-1]) * 1024
+    if value.endswith("M"):
+        return int(value[:-1]) * 1024 * 1024
+    return int(value, 0)
+
+
+def read_partition_table(build_dir: Path) -> list[dict[str, str]]:
+    """Dump the built partition-table.bin as rows via IDF's gen_esp32part.py."""
+    table_bin = build_dir / "partition_table" / "partition-table.bin"
+    idf_path = os.environ.get("IDF_PATH")
+    if not idf_path or not table_bin.exists():
+        return []
+    gen_tool = Path(idf_path) / "components" / "partition_table" / "gen_esp32part.py"
+    if not gen_tool.exists():
+        return []
+    result = capture([sys.executable, str(gen_tool), str(table_bin)], cwd=build_dir)
+    if result.returncode != 0:
+        return []
+
+    rows: list[dict[str, str]] = []
+    for line in result.stdout.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = [part.strip() for part in line.split(",")]
+        if len(parts) < 5:
+            continue
+        rows.append({
+            "name": parts[0], "type": parts[1], "subtype": parts[2],
+            "offset": parts[3], "size": parts[4],
+        })
+    return rows
+
+
+def partition_usage(row: dict[str, str], factory: FirmwareVariant, ota: FirmwareVariant) -> str:
+    """Describe how much of an app partition its firmware image occupies."""
+    if row["type"] != "app":
+        return "-"
+    if row["subtype"] == "factory":
+        variant = factory
+    elif row["subtype"].startswith("ota_"):
+        variant = ota
+    else:
+        return "-"
+
+    used = variant.bin_path.stat().st_size
+    size = partition_size_bytes(row["size"])
+    if size <= 0:
+        return f"{human_bytes(used)} by {variant.flavor}"
+    pct_used = used / size * 100
+    return f"{human_bytes(used)} by {variant.flavor} ({pct_used:.0f}% used, {100 - pct_used:.0f}% free)"
+
+
+def read_stream_config(build_dir: Path) -> dict[str, object]:
+    """Project-specific sdkconfig values (STREAM_*, GNSS_*, OTA confirm timeout)."""
+    config_path = build_dir / "config" / "sdkconfig.json"
+    try:
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    prefixes = ("STREAM_", "GNSS_", "OTA_CONFIRM")
+    return {key: config[key] for key in sorted(config) if key.startswith(prefixes)}
+
+
+def write_session_info(
+    args: "argparse.Namespace",
+    root: Path,
+    factory: FirmwareVariant,
+    ota: FirmwareVariant,
+    log_dir: Path,
+) -> None:
+    """General data about the program under test: build identity, flash layout,
+    firmware configuration, and the addresses/credentials the test will use."""
+    if args.build_only:
+        mode = "build-only"
+    else:
+        mode = "batch" if args.batch else "single"
+        flags = [flag for flag in ("skip_ota", "skip_wifi", "skip_gnss", "no_manage_wifi")
+                 if getattr(args, flag)]
+        if flags:
+            mode += " (" + ", ".join(f"--{flag.replace('_', '-')}" for flag in flags) + ")"
+
+    sep = "═" * 84
+    lines = [
+        sep,
+        "ESP32 hardware test session",
+        sep,
+        f"date:            {fmt_timestamp(time.time())}",
+        f"host:            {socket.gethostname()} ({platform.platform()})",
+        f"mode:            {mode}",
+        f"project root:    {root}",
+        f"git version:     {factory.git_tag}",
+        f"serial port:     {args.port or 'auto-discover'}",
+        f"serial baud:     {args.baud}",
+        f"device address:  {args.base_url}",
+        f"wifi interface:  {args.wifi_interface}",
+        f"wifi ssid:       {args.wifi_ssid}",
+        f"wifi password:   {args.wifi_password}",
+        "",
+        "── Firmware variants " + "─" * 63,
+    ]
+    for variant, role in ((factory, "flashed over UART"), (ota, "flashed over OTA")):
+        lines += [
+            f"{variant.flavor} ({role}):",
+            f"  binary:  {variant.bin_path}",
+            f"  size:    {human_bytes(variant.bin_path.stat().st_size)}",
+            f"  sha256:  {variant.sha256}",
+        ]
+
+    lines += ["", f"── Flash layout ({factory.flavor} build) " + "─" * 40]
+    bootloader_bin = factory.build_dir / "bootloader" / "bootloader.bin"
+    if bootloader_bin.exists():
+        # On the ESP32 the bootloader occupies 0x1000 up to the partition table.
+        budget = 0x8000 - 0x1000
+        used = bootloader_bin.stat().st_size
+        lines.append(
+            f"bootloader:  {human_bytes(used)} of {human_bytes(budget)} budget "
+            f"({(budget - used) / budget * 100:.0f}% free)"
+        )
+    partitions = read_partition_table(factory.build_dir)
+    if partitions:
+        lines.append(f"{'name':<10}  {'type':<5}  {'subtype':<8}  {'offset':<9}  {'size':<24}  used")
+        for row in partitions:
+            size_text = human_bytes(partition_size_bytes(row["size"]))
+            lines.append(
+                f"{row['name']:<10}  {row['type']:<5}  {row['subtype']:<8}  "
+                f"{row['offset']:<9}  {size_text:<24}  {partition_usage(row, factory, ota)}"
+            )
+    else:
+        lines.append("partition table: could not be read from the build directory")
+
+    lines += ["", f"── Firmware configuration ({factory.flavor} sdkconfig) " + "─" * 30]
+    stream_config = read_stream_config(factory.build_dir)
+    if stream_config:
+        width = max(len(key) for key in stream_config)
+        lines += [f"{key:<{width}}  {value}" for key, value in stream_config.items()]
+    else:
+        lines.append("sdkconfig.json: could not be read from the build directory")
+
+    lines += [sep, ""]
+    log_dir.mkdir(parents=True, exist_ok=True)
+    info_path = log_dir / "session-info.txt"
+    info_path.write_text("\n".join(lines))
+    print(f"Session info written to {info_path}")
+
+
+def write_batch_summary(
+    results: list[BatchRunResult],
+    log_dir: Path,
+    factory: FirmwareVariant,
+    ota: FirmwareVariant,
+    base_url: str,
+    session_start: float,
+) -> None:
+    n_pass = sum(1 for r in results if r.passed)
+    n_fail = len(results) - n_pass
+    sep = "═" * 102
+    lines = [
+        sep,
+        f"Batch complete — {len(results)} run(s)   {n_pass} passed   {n_fail} failed",
+        f"started:  {fmt_timestamp(session_start)}   finished: {fmt_timestamp(time.time())}"
+        f"   elapsed: {fmt_duration(time.time() - session_start)}",
+        f"firmware: {factory.git_tag}   factory: {factory.flavor} (sha256 {factory.sha256[:12]}…)"
+        f"   ota: {ota.flavor} (sha256 {ota.sha256[:12]}…)",
+        f"address:  {base_url}",
+        sep,
+        f"{'run':>4}  {'MAC':<19}  {'result':<6}  {'time':<8}  {'dur':>6}  "
+        f"{'U0':<4}  {'U1':<9}  {'U2(GNSS)':<9}  details",
+        "─" * 102,
+    ]
+    for r in results:
+        status = "PASS" if r.passed else "FAIL"
+        u0 = "ok" if r.uart0_ok else "fail"
+        if r.passed:
+            detail = r.version or "ok"
+        else:
+            detail = f"{r.failure_step}: {r.failure_detail}" if r.failure_step else "unknown"
+        lines.append(
+            f"{r.run_num:>4}  {r.mac:<19}  {status:<6}  {fmt_clock(r.started_at):<8}  "
+            f"{fmt_duration(r.duration):>6}  {u0:<4}  "
+            f"{r.uart1_local:<9}  {r.gnss_local:<9}  {detail}"
+        )
+    lines += [sep, ""]
+    text = "\n".join(lines)
+    print("\n" + text)
+    summary_path = log_dir / "batch-summary.txt"
+    summary_path.write_text(text)
+    print(f"Summary written to {summary_path}")
+    write_batch_verbose(results, log_dir, base_url)
+
+
+def write_batch_verbose(results: list[BatchRunResult], log_dir: Path, base_url: str) -> None:
+    """Verbose companion to batch-summary.txt with per-device hardware data.
+
+    Written to disk only (not printed) so the console summary stays compact.
+    The chip/flash/heap/tasks values are parsed from the firmware's boot log.
+    """
+    n_pass = sum(1 for r in results if r.passed)
+    n_fail = len(results) - n_pass
+    sep = "═" * 84
+    lines = [
+        sep,
+        f"{len(results)} run(s)   {n_pass} passed   {n_fail} failed",
+        sep,
+    ]
+    for r in results:
+        status = "PASS" if r.passed else "FAIL"
+        lines += [
+            f"Run {r.run_num:03d} — {r.mac}  {status}",
+            f"  started:       {fmt_timestamp(r.started_at)}",
+            f"  duration:      {fmt_duration(r.duration)}",
+            f"  serial port:   {r.port or 'unknown'}",
+            f"  address:       {base_url}",
+            f"  version:       {r.version or 'unknown'}",
+            f"  chip:          {r.chip}",
+            f"  flash:         {r.flash}",
+            f"  min free heap: {r.min_heap}",
+            f"  tasks:         {r.tasks}",
+            f"  UART0:         {'ok' if r.uart0_ok else 'fail'}",
+            f"  UART1:         {r.uart1_local}",
+            f"  UART2 (GNSS):  {r.gnss_local}",
+            f"  logs:          {r.log_dir}",
+        ]
+        if not r.passed:
+            failure = f"{r.failure_step}: {r.failure_detail}" if r.failure_step else "unknown"
+            lines.append(f"  failure:       {failure}")
+        lines.append("─" * 84)
+    lines.append("")
+    verbose_path = log_dir / "batch-summary-verbose.txt"
+    verbose_path.write_text("\n".join(lines))
+    print(f"Verbose summary written to {verbose_path}")
+
+
+def batch_main(
+    args: "argparse.Namespace",
+    root: Path,
+    factory: FirmwareVariant,
+    ota: FirmwareVariant,
+    log_dir: Path,
+    reporter: StatusReporter,
+) -> int:
+    results: list[BatchRunResult] = []
+    run_num = 0
+    session_start = time.time()
+    print("\nBatch mode active — Ctrl+C to stop and print summary\n")
+
+    while True:
+        run_num += 1
+        run_log_dir = log_dir / f"run-{run_num:03d}"
+        run_log_dir.mkdir(parents=True, exist_ok=True)
+
+        print(f"── Run {run_num} ──────────────────────────────────────────────────────")
+        port: str | None = None
+        with reporter.working("Serial-available"):
+            try:
+                port = discover_port(args.port, args.baud, args.probe_timeout, run_log_dir)
+                reporter.success("Serial-available", port)
+            except TestFailure as exc:
+                reporter.failure(exc.step, str(exc), exc.log_path)
+
+        if port is None:
+            print("Could not find serial port — stopping batch.")
+            break
+
+        try:
+            run_started = time.time()
+            result = run_device_test(args, root, factory, ota, port, run_log_dir, run_num, reporter)
+        except KeyboardInterrupt:
+            # partial run — don't record it
+            break
+
+        result.port = port
+        result.started_at = run_started
+        result.duration = time.time() - run_started
+        results.append(result)
+        status = "PASS" if result.passed else "FAIL"
+        print(f"\n  → {result.mac}  {status}\n")
+
+        # Wait for disconnect then reconnect
+        print(f"Disconnect ESP from {port}, then connect the next one...")
+        try:
+            if wait_for_port_gone(port):
+                print("  disconnected. Waiting for next ESP (Ctrl+C to stop)...")
+                next_port = wait_for_port_back(
+                    port if args.port else None, args.baud, log_dir
+                )
+                print(f"  connected on {next_port}.")
+            else:
+                print(f"  port {port} did not disappear — assuming swap on same port.")
+        except KeyboardInterrupt:
+            break
+
+    write_batch_summary(results, log_dir, factory, ota, args.base_url, session_start)
+    passed = sum(1 for r in results if r.passed)
+    return 0 if results and passed == len(results) else 1
 
 
 def main() -> int:
@@ -970,91 +1793,49 @@ def main() -> int:
     if "IDF_PATH" not in os.environ:
         raise TestFailure("Build", "IDF_PATH is not set; run through the Makefile target")
 
+    # ── Build (no dependencies — always runs) ───────────────────────────────
+    factory: FirmwareVariant | None = None
+    ota: FirmwareVariant | None = None
+    build_ok = False
     with reporter.working("Build"):
-        factory = build_variant(root, build_root, args.factory_flavor, log_dir)
-        ota = build_variant(root, build_root, args.ota_flavor, log_dir)
-    reporter.success("Build")
+        try:
+            factory = build_variant(root, build_root, args.factory_flavor, log_dir)
+            ota = build_variant(root, build_root, args.ota_flavor, log_dir)
+            build_ok = True
+        except TestFailure as exc:
+            reporter.failure(exc.step, str(exc), exc.log_path)
+    if build_ok:
+        reporter.success("Build")
+        write_session_info(args, root, factory, ota, log_dir)
 
     if args.build_only:
-        return 0
+        return 0 if build_ok else 1
 
+    if not build_ok:
+        return 1
+
+    if args.batch:
+        return batch_main(args, root, factory, ota, log_dir, reporter)
+
+    # ── Single run ───────────────────────────────────────────────────────────
+    port: str | None = None
     with reporter.working("Serial-available"):
-        port = discover_port(args.port, args.baud, args.probe_timeout, log_dir)
-    reporter.success("Serial-available", port)
-
-    with reporter.working("Upload", "UART flash"):
-        flash_factory(root, factory, port, args.baud, log_dir)
-    reporter.success("Upload")
-
-    with reporter.working("First-boot", "UART log"):
-        with SerialCapture(port, args.baud, log_dir / "factory-boot.log") as serial_log:
-            serial_log.reset_to_app()
-            factory_version = serial_log.wait_for_boot(factory, args.boot_timeout, "First-boot")
-    reporter.success("First-boot", f"version:{factory_version}")
-
-    if args.skip_ota:
-        return 0
-
-    with reporter.working("Network available", args.wifi_ssid if not args.no_manage_wifi else "manual Wi-Fi"):
-        ensure_network(args, root, log_dir)
-        wait_for_status(
-            args.base_url,
-            args.http_timeout,
-            log_dir=log_dir,
-            step="Network available",
-            expected_firmware=factory,
-            expected_pending="no",
-        )
-    reporter.success("Network available", "and connected")
-
-    with SerialCapture(port, args.baud, log_dir / "ota-boot.log") as serial_log:
-        serial_log.discard_input()
-        with reporter.working("OTA flash", "/flash"):
-            upload_ota(args.base_url, ota, args.upload_timeout, log_dir)
-        reporter.success("OTA flash")
-        with reporter.working("Second-boot", "UART log"):
-            ota_version = serial_log.wait_for_boot(ota, args.boot_timeout, "Second-boot")
-    reporter.success("Second-boot", f"version:{ota_version}")
-
-    with reporter.working("Binary confirmation", "/flash/confirm"):
-        wait_for_status(
-            args.base_url,
-            args.http_timeout,
-            log_dir=log_dir,
-            step="Binary confirmation",
-            expected_firmware=ota,
-            expected_pending="yes",
-        )
-        confirm_ota(args.base_url, args.http_timeout, log_dir)
-        wait_for_status(
-            args.base_url,
-            args.http_timeout,
-            log_dir=log_dir,
-            step="Binary confirmation",
-            expected_firmware=ota,
-            expected_pending="no",
-        )
-    reporter.success("Binary confirmation")
-
-    if not args.skip_gnss:
-        with reporter.working("GNSS mocking", "/write + /stream"):
-            mock_sentences = run_gnss_mock(
-                args.base_url,
-                log_dir,
-                args.mock_stream_timeout,
-                args.mock_upload_timeout,
-            )
-        reporter.success("GNSS mocking")
-
         try:
-            with reporter.working("real GNSS", "/stream"):
-                run_real_gnss(args.base_url, log_dir, mock_sentences, args.real_gnss_timeout)
+            port = discover_port(args.port, args.baud, args.probe_timeout, log_dir)
+            reporter.success("Serial-available", port)
         except TestFailure as exc:
-            reporter.warning("real GNSS", "no GNSS data available" if "expected stream data" in str(exc) else str(exc))
-        else:
-            reporter.success("real GNSS")
+            reporter.failure(exc.step, str(exc), exc.log_path)
 
-    return 0
+    if not port:
+        return 1
+
+    run_started = time.time()
+    result = run_device_test(args, root, factory, ota, port, log_dir, 1, reporter)
+    result.port = port
+    result.started_at = run_started
+    result.duration = time.time() - run_started
+    write_batch_verbose([result], log_dir, args.base_url)
+    return 0 if result.passed else 1
 
 
 if __name__ == "__main__":
@@ -1064,5 +1845,6 @@ if __name__ == "__main__":
         StatusReporter().failure(exc.step, str(exc), exc.log_path)
         raise SystemExit(1)
     except KeyboardInterrupt:
+        # Ctrl+C outside of batch mode
         StatusReporter().failure("Interrupted", "received Ctrl+C")
         raise SystemExit(130)

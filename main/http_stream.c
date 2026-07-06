@@ -11,7 +11,6 @@
  * would remove bytes before another client could see them.
  */
 
-#include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -22,11 +21,11 @@
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
-#include "lwip/sockets.h"
 
 #include "generic_task.h"
 #include "gnss.h"
 #include "http_stream.h"
+#include "http_util.h"
 #include "log_stream.h"
 #include "ota_update.h"
 
@@ -70,27 +69,6 @@ static bool latest_publication_copy_if_new(gnss_publication_t *publication,
 	xSemaphoreGive(s_latest_mutex);
 
 	return copied;
-}
-
-static bool stream_client_is_connected(httpd_req_t *req)
-{
-	const int socket_fd = httpd_req_to_sockfd(req);
-	char byte;
-
-	/*
-	 * Sends detect most disconnects. This non-blocking peek also releases a
-	 * worker when the antenna is silent and there is no next send to fail.
-	 */
-	const int received = recv(socket_fd, &byte, sizeof(byte), MSG_PEEK | MSG_DONTWAIT);
-	if (received == 0) {
-		return false;
-	}
-
-	if (received < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
-		return false;
-	}
-
-	return true;
 }
 
 static esp_err_t stream_response_send(httpd_req_t *req, uint8_t worker_index, const char *content_type)
@@ -140,7 +118,7 @@ static esp_err_t stream_response_send(httpd_req_t *req, uint8_t worker_index, co
 		 * obsolete intermediate points instead of building a backlog.
 		 */
 		ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(HTTP_DISCONNECT_CHECK_MS));
-		if (!stream_client_is_connected(req)) {
+		if (!http_client_is_connected(req)) {
 			ESP_LOGI(TAG, "stream worker %u client disconnected", worker_index);
 			return ESP_FAIL;
 		}
@@ -190,7 +168,7 @@ static esp_err_t read_get_handler(httpd_req_t *req)
 }
 
 static const httpd_uri_t read_uri = {
-	.uri = "/stream",
+	.uri = CONFIG_STREAM_ROUTE_STREAM,
 	.method = HTTP_GET,
 	.handler = read_get_handler,
 };
@@ -213,7 +191,7 @@ static esp_err_t view_get_handler(httpd_req_t *req)
 }
 
 static const httpd_uri_t view_uri = {
-	.uri = "/view",
+	.uri = CONFIG_STREAM_ROUTE_VIEW,
 	.method = HTTP_GET,
 	.handler = view_get_handler,
 };
@@ -259,7 +237,8 @@ static esp_err_t write_post_handler(httpd_req_t *req)
 	if (req->content_len == 0) {
 		httpd_resp_set_status(req, "411 Length Required");
 		httpd_resp_set_type(req, "text/plain");
-		httpd_resp_sendstr(req, "POST /write requires a non-empty Content-Length body\n");
+		httpd_resp_sendstr(req, "POST " CONFIG_STREAM_ROUTE_WRITE
+					" requires a non-empty Content-Length body\n");
 		return ESP_OK;
 	}
 
@@ -274,9 +253,31 @@ static esp_err_t write_post_handler(httpd_req_t *req)
 }
 
 static const httpd_uri_t write_uri = {
-	.uri = "/write",
+	.uri = CONFIG_STREAM_ROUTE_WRITE,
 	.method = HTTP_POST,
 	.handler = write_post_handler,
+};
+
+static esp_err_t loopback_get_handler(httpd_req_t *req)
+{
+	const gnss_loopback_result_t result =
+		gnss_uart_loopback_test(pdMS_TO_TICKS(5000));
+	char body[48];
+
+	if (result.detected) {
+		snprintf(body, sizeof(body), "loopback=yes baud=%d\n", result.baud_rate);
+	} else {
+		snprintf(body, sizeof(body), "loopback=no\n");
+	}
+
+	httpd_resp_set_type(req, "text/plain");
+	return httpd_resp_sendstr(req, body);
+}
+
+static const httpd_uri_t loopback_uri = {
+	.uri = CONFIG_STREAM_ROUTE_GNSS_LOOPBACK,
+	.method = HTTP_GET,
+	.handler = loopback_get_handler,
 };
 
 static void http_stream_worker_task(void *arg)
@@ -432,7 +433,7 @@ esp_err_t http_stream_stack_init(void)
 	 * station count and HTTP socket count are separate limits.
 	 */
 	config.lru_purge_enable = false;
-	config.max_uri_handlers = 8;
+	config.max_uri_handlers = 10;
 	config.max_open_sockets = CONFIG_STREAM_MAX_HTTP_CLIENTS + 4;
 
 	httpd_handle_t server = NULL;
@@ -442,6 +443,7 @@ esp_err_t http_stream_stack_init(void)
 	ESP_ERROR_CHECK(httpd_register_uri_handler(server, &read_uri));
 	ESP_ERROR_CHECK(httpd_register_uri_handler(server, &view_uri));
 	ESP_ERROR_CHECK(httpd_register_uri_handler(server, &write_uri));
+	ESP_ERROR_CHECK(httpd_register_uri_handler(server, &loopback_uri));
 	ESP_ERROR_CHECK(ota_update_register_http_handlers(server));
 	ESP_ERROR_CHECK(log_stream_register_http_handlers(server));
 

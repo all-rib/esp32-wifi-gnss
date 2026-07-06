@@ -17,7 +17,6 @@
  */
 
 #include <stdbool.h>
-#include <limits.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -33,9 +32,17 @@
 
 #include "gnss.h"
 
-#define UART2_PORT UART_NUM_2
+#define UART2_PORT UART_NUM_1
 #define UART2_TX_PIN GPIO_NUM_17
 #define UART2_RX_PIN GPIO_NUM_16
+
+/* UART1 probe — GPIO9 RX / GPIO10 TX (safe at runtime with DIO flash mode). */
+#define UART1_PORT              UART_NUM_2
+#define UART1_TX_PIN            GPIO_NUM_10
+#define UART1_RX_PIN            GPIO_NUM_9
+#define UART1_PROBE_TASK_STACK  3072
+#define UART1_PROBE_TASK_PRIO   (tskIDLE_PRIORITY + 2)
+
 #define UART_DRIVER_RX_BUFFER_SIZE 2048
 #define UART_READ_CHUNK_SIZE 512
 #define UART_READ_WAIT_MS 20
@@ -71,6 +78,15 @@ static const baud_scan_rate_t UART2_BAUD_SCAN_RATES[] = {
 
 #define UART2_BAUD_SCAN_RATE_COUNT \
 	(sizeof(UART2_BAUD_SCAN_RATES) / sizeof(UART2_BAUD_SCAN_RATES[0]))
+
+/* Byte sequence highly unlikely to appear as device noise and not a valid
+ * NMEA start byte ('$'). Shared by the UART2 and UART1 loopback tests. */
+static const uint8_t LOOPBACK_PATTERN[] = {
+	0xAA, 0x55, 0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x23,
+	0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF, 0xFF, 0x00,
+};
+#define LOOPBACK_PATTERN_LEN ((int)sizeof(LOOPBACK_PATTERN))
+#define LOOPBACK_ECHO_TIMEOUT_MS 100
 
 typedef struct {
 	bool locked;
@@ -121,6 +137,9 @@ static QueueSetHandle_t s_filter_queue_set;
 static TimerHandle_t s_selection_timer;
 static SemaphoreHandle_t s_parser_mutex;
 static SemaphoreHandle_t s_override_flush_done;
+/* Serialises all uart_read_bytes / uart_write_bytes calls on UART2 so the
+ * loopback test can take exclusive access without racing the GNSS tasks. */
+static SemaphoreHandle_t s_uart2_access;
 static uart2_baud_scan_state_t s_baud_scan_state;
 static nmea_probe_state_t s_probe_state;
 static nmea_parser_state_t s_parser_state;
@@ -128,7 +147,7 @@ static bool s_input_override_active;
 static bool s_input_override_closing;
 static uint32_t s_input_epoch = 1;
 
-static inline int nmea_hex_digit_to_value(uint8_t digit)
+static inline int hex_digit_value(uint8_t digit)
 {
 	if (digit >= '0' && digit <= '9') {
 		return digit - '0';
@@ -163,8 +182,8 @@ static bool nmea_checksum_ok(const uint8_t *sentence, int len)
 		return false;
 	}
 
-	const int high = nmea_hex_digit_to_value(star[1]);
-	const int low = nmea_hex_digit_to_value(star[2]);
+	const int high = hex_digit_value(star[1]);
+	const int low = hex_digit_value(star[2]);
 	if (high < 0 || low < 0) {
 		return false;
 	}
@@ -528,20 +547,16 @@ static void gnss_uart_task(void *arg)
 	uint8_t buffer[UART_READ_CHUNK_SIZE];
 
 	while (true) {
+		xSemaphoreTake(s_uart2_access, portMAX_DELAY);
 		const int read_len = uart_read_bytes(UART2_PORT,
 						    buffer,
 						    sizeof(buffer),
 						    pdMS_TO_TICKS(UART_READ_WAIT_MS));
+		xSemaphoreGive(s_uart2_access);
 
 		if (read_len > 0) {
 			gnss_uart_input_feed(buffer, read_len);
 		}
-
-		/*
-		 * Observation: the initialization task found the baud rate before this
-		 * steady-state reader started. If antennas can change baud at runtime,
-		 * add a silence or checksum-failure timeout that launches a rescan.
-		 */
 	}
 }
 
@@ -551,7 +566,7 @@ static void gnss_init_task(void *arg)
 
 	/*
 	 * Hardware setup and baud probing live in their own task because an absent
-	 * antenna must not block SoftAP or HTTP initialization. Only this task reads
+	 * device must not block SoftAP or HTTP initialization. Only this task reads
 	 * UART2 until a checksum-valid NMEA sentence proves the active baud rate.
 	 */
 	setup_uart2();
@@ -562,15 +577,26 @@ static void gnss_init_task(void *arg)
 	s_baud_scan_state.locked = false;
 	uart2_baud_set(0);
 
-	while (!s_baud_scan_state.locked) {
+	bool loopback_tested = false;
+	size_t prev_scan_index = 0;
+
+	for (;;) {
+		xSemaphoreTake(s_uart2_access, portMAX_DELAY);
 		const int read_len = uart_read_bytes(UART2_PORT,
 						    buffer,
 						    sizeof(buffer),
 						    pdMS_TO_TICKS(UART_READ_WAIT_MS));
-
-		if (read_len > 0 && nmea_probe_feed(&s_probe_state, buffer, read_len)) {
+		const bool locked_now = (read_len > 0) &&
+					nmea_probe_feed(&s_probe_state, buffer, read_len);
+		if (locked_now) {
 			s_baud_scan_state.locked = true;
+		} else {
+			uart2_baud_scan_service();
+		}
+		const size_t current_scan_index = s_baud_scan_state.index;
+		xSemaphoreGive(s_uart2_access);
 
+		if (locked_now) {
 			/*
 			 * Re-feed the chunk that established the baud rate: it contains a
 			 * valid line and may also contain the matching line or later data.
@@ -583,7 +609,24 @@ static void gnss_init_task(void *arg)
 			break;
 		}
 
-		uart2_baud_scan_service();
+		/*
+		 * After one complete scan cycle with no valid NMEA, check whether a
+		 * TX→RX loopback wire is present on the UART2 pins. The result is
+		 * logged to UART0 so the host test can read it without WiFi.
+		 */
+		if (!loopback_tested &&
+		    current_scan_index == 0 &&
+		    prev_scan_index == UART2_BAUD_SCAN_RATE_COUNT - 1) {
+			loopback_tested = true;
+			const gnss_loopback_result_t lb =
+				gnss_uart_loopback_test(pdMS_TO_TICKS(2000));
+			if (lb.detected) {
+				ESP_LOGI(TAG, "UART2 loopback: yes baud=%d", lb.baud_rate);
+			} else {
+				ESP_LOGI(TAG, "UART2 loopback: no");
+			}
+		}
+		prev_scan_index = current_scan_index;
 	}
 
 	BaseType_t created = xTaskCreatePinnedToCore(gnss_uart_task,
@@ -647,7 +690,7 @@ static void publish_best_candidate(const gnss_candidate_t *best_candidate,
 
 	if (!*has_best_candidate) {
 		/*
-		 * No stale repeat is sent. Consumers wait until the antenna produces a
+		 * No stale repeat is sent. Consumers wait until the device produces a
 		 * new valid pair, which keeps silence distinguishable from fresh data.
 		 */
 		return;
@@ -746,6 +789,7 @@ esp_err_t gnss_stack_init(void)
 					    GNSS_FILTER_CONTROL_QUEUE_LENGTH);
 	s_parser_mutex = xSemaphoreCreateMutex();
 	s_override_flush_done = xSemaphoreCreateBinary();
+	s_uart2_access = xSemaphoreCreateMutex();
 
 	if (s_candidate_queue == NULL ||
 	    s_timer_event_queue == NULL ||
@@ -753,7 +797,8 @@ esp_err_t gnss_stack_init(void)
 	    s_publication_queue == NULL ||
 	    s_filter_queue_set == NULL ||
 	    s_parser_mutex == NULL ||
-	    s_override_flush_done == NULL) {
+	    s_override_flush_done == NULL ||
+	    s_uart2_access == NULL) {
 		return ESP_ERR_NO_MEM;
 	}
 
@@ -775,6 +820,116 @@ esp_err_t gnss_stack_init(void)
 	return ESP_OK;
 }
 
+static gnss_loopback_result_t uart_loopback_test(uart_port_t port)
+{
+	gnss_loopback_result_t result = { .detected = false, .baud_rate = 0 };
+
+	for (size_t i = 0; i < UART2_BAUD_SCAN_RATE_COUNT; i++) {
+		const int baud = UART2_BAUD_SCAN_RATES[i].baud_rate;
+
+		uart_set_baudrate(port, (uint32_t)baud);
+		uart_flush_input(port);
+		uart_write_bytes(port, (const char *)LOOPBACK_PATTERN, (size_t)LOOPBACK_PATTERN_LEN);
+
+		uint8_t echo[sizeof(LOOPBACK_PATTERN)];
+		int received = 0;
+		const TickType_t deadline = xTaskGetTickCount() + pdMS_TO_TICKS(LOOPBACK_ECHO_TIMEOUT_MS);
+
+		while (received < LOOPBACK_PATTERN_LEN && xTaskGetTickCount() < deadline) {
+			const int n = uart_read_bytes(port,
+						      echo + received,
+						      (uint32_t)(LOOPBACK_PATTERN_LEN - received),
+						      pdMS_TO_TICKS(10));
+			if (n > 0) {
+				received += n;
+			}
+		}
+
+		if (received == LOOPBACK_PATTERN_LEN &&
+		    memcmp(echo, LOOPBACK_PATTERN, (size_t)LOOPBACK_PATTERN_LEN) == 0) {
+			result.detected = true;
+			result.baud_rate = baud;
+			break;
+		}
+	}
+
+	return result;
+}
+
+static void uart1_probe_task(void *arg)
+{
+	const uart_config_t uart_config = {
+		.baud_rate  = UART2_BAUD_SCAN_RATES[0].baud_rate,
+		.data_bits  = UART_DATA_8_BITS,
+		.parity     = UART_PARITY_DISABLE,
+		.stop_bits  = UART_STOP_BITS_1,
+		.flow_ctrl  = UART_HW_FLOWCTRL_DISABLE,
+		.source_clk = UART_SCLK_DEFAULT,
+	};
+
+	if (uart_driver_install(UART1_PORT, UART_DRIVER_RX_BUFFER_SIZE,
+				0, 0, NULL, 0) != ESP_OK) {
+		ESP_LOGW(TAG, "UART1: driver install failed, skipping probe");
+		vTaskDelete(NULL);
+		return;
+	}
+	uart_param_config(UART1_PORT, &uart_config);
+	uart_set_pin(UART1_PORT, UART1_TX_PIN, UART1_RX_PIN,
+		     UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
+	uart_flush_input(UART1_PORT);
+
+	nmea_probe_state_t probe;
+	nmea_probe_reset(&probe);
+
+	size_t scan_index = 0;
+	TickType_t baud_started = xTaskGetTickCount();
+	uint8_t buf[UART_READ_CHUNK_SIZE];
+
+	ESP_LOGI(TAG, "UART1: probing at %d baud",
+		 UART2_BAUD_SCAN_RATES[0].baud_rate);
+
+	for (;;) {
+		const int n = uart_read_bytes(UART1_PORT, buf, sizeof(buf),
+					      pdMS_TO_TICKS(UART_READ_WAIT_MS));
+		if (n > 0 && nmea_probe_feed(&probe, buf, n)) {
+			ESP_LOGI(TAG, "UART1 locked at %d baud",
+				 UART2_BAUD_SCAN_RATES[scan_index].baud_rate);
+			break;
+		}
+
+		const uint32_t dwell = UART2_BAUD_SCAN_RATES[scan_index].dwell_ms;
+		if ((xTaskGetTickCount() - baud_started) < pdMS_TO_TICKS(dwell)) {
+			continue;
+		}
+
+		const size_t old_index = scan_index;
+		scan_index = (scan_index + 1) % UART2_BAUD_SCAN_RATE_COUNT;
+		baud_started = xTaskGetTickCount();
+		nmea_probe_reset(&probe);
+		uart_set_baudrate(UART1_PORT,
+				  (uint32_t)UART2_BAUD_SCAN_RATES[scan_index].baud_rate);
+		uart_flush_input(UART1_PORT);
+		ESP_LOGI(TAG, "UART1: probing at %d baud",
+			 UART2_BAUD_SCAN_RATES[scan_index].baud_rate);
+
+		if (old_index != UART2_BAUD_SCAN_RATE_COUNT - 1) {
+			continue;
+		}
+
+		/* Full scan cycle with no valid NMEA — run loopback test. */
+		const gnss_loopback_result_t lb = uart_loopback_test(UART1_PORT);
+		if (lb.detected) {
+			ESP_LOGI(TAG, "UART1 loopback: yes baud=%d", lb.baud_rate);
+		} else {
+			ESP_LOGI(TAG, "UART1 loopback: no");
+		}
+		break;
+	}
+
+	uart_driver_delete(UART1_PORT);
+	vTaskDelete(NULL);
+}
+
 esp_err_t gnss_stack_start_tasks(void)
 {
 	BaseType_t created = xTaskCreatePinnedToCore(gnss_filter_task,
@@ -790,7 +945,7 @@ esp_err_t gnss_stack_start_tasks(void)
 
 	/*
 	 * Start timed quality windows before UART detection. A /write mock stream
-	 * must work even when there is no physical antenna connected.
+	 * must work even when there is no physical device connected.
 	 */
 	if (xTimerStart(s_selection_timer, 0) != pdPASS) {
 		return ESP_FAIL;
@@ -803,6 +958,18 @@ esp_err_t gnss_stack_start_tasks(void)
 					 GNSS_INIT_TASK_PRIORITY,
 					 NULL,
 					 tskNO_AFFINITY);
+	if (created != pdPASS) {
+		return ESP_ERR_NO_MEM;
+	}
+
+	/* Probe UART1 in parallel — logs "UART1 locked/loopback/no" to UART0. */
+	created = xTaskCreatePinnedToCore(uart1_probe_task,
+					  "uart1_probe",
+					  UART1_PROBE_TASK_STACK,
+					  NULL,
+					  UART1_PROBE_TASK_PRIO,
+					  NULL,
+					  tskNO_AFFINITY);
 	if (created != pdPASS) {
 		return ESP_ERR_NO_MEM;
 	}
@@ -856,17 +1023,7 @@ esp_err_t gnss_input_override_feed(const uint8_t *data, size_t len)
 		return ESP_ERR_INVALID_STATE;
 	}
 
-	/*
-	 * HTTP feeds small chunks today. Keep the public API correct for larger
-	 * callers too because nmea_parser_feed() uses an int-sized byte count.
-	 */
-	while (len > 0) {
-		const int chunk_len = len > INT_MAX ? INT_MAX : (int)len;
-
-		nmea_parser_feed(&s_parser_state, data, chunk_len);
-		data += chunk_len;
-		len -= (size_t)chunk_len;
-	}
+	nmea_parser_feed(&s_parser_state, data, (int)len);
 
 	xSemaphoreGive(s_parser_mutex);
 	return ESP_OK;
@@ -909,4 +1066,35 @@ void gnss_input_override_end(void)
 	xSemaphoreGive(s_parser_mutex);
 
 	ESP_LOGI(TAG, "HTTP GNSS input override ended");
+}
+
+gnss_loopback_result_t gnss_uart_loopback_test(TickType_t timeout_ticks)
+{
+	gnss_loopback_result_t result = { .detected = false, .baud_rate = 0 };
+
+	if (xSemaphoreTake(s_uart2_access, timeout_ticks) != pdTRUE) {
+		ESP_LOGW(TAG, "loopback test: could not acquire UART2 access mutex");
+		return result;
+	}
+
+	result = uart_loopback_test(UART2_PORT);
+	if (result.detected) {
+		ESP_LOGI(TAG, "UART2 loopback confirmed at %d baud", result.baud_rate);
+	}
+
+	/*
+	 * Restore a clean scan state. If the baud was already locked by the init
+	 * task (real device), put the hardware back to the locked baud rate so
+	 * gnss_uart_task keeps working. If not locked, restart the scan from the
+	 * lowest rate so gnss_init_task can continue normally.
+	 */
+	if (s_baud_scan_state.locked) {
+		uart_set_baudrate(UART2_PORT,
+				  (uint32_t)UART2_BAUD_SCAN_RATES[s_baud_scan_state.index].baud_rate);
+	} else {
+		uart2_baud_set(0);
+	}
+
+	xSemaphoreGive(s_uart2_access);
+	return result;
 }

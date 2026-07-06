@@ -236,7 +236,8 @@ static esp_err_t ota_flash_post_handler(httpd_req_t *req)
 	if (req->content_len == 0) {
 		return ota_send_text(req,
 				     "411 Length Required",
-				     "POST /flash requires a non-empty Content-Length body\n");
+				     "POST " CONFIG_STREAM_ROUTE_FLASH
+				     " requires a non-empty Content-Length body\n");
 	}
 
 	if (!ota_sha256_header_parse(req, expected_sha256)) {
@@ -266,7 +267,7 @@ static esp_err_t ota_flash_post_handler(httpd_req_t *req)
 }
 
 static const httpd_uri_t ota_flash_uri = {
-	.uri = "/flash",
+	.uri = CONFIG_STREAM_ROUTE_FLASH,
 	.method = HTTP_POST,
 	.handler = ota_flash_post_handler,
 };
@@ -293,7 +294,7 @@ static esp_err_t ota_status_get_handler(httpd_req_t *req)
 }
 
 static const httpd_uri_t ota_status_uri = {
-	.uri = "/flash/status",
+	.uri = CONFIG_STREAM_ROUTE_FLASH "/status",
 	.method = HTTP_GET,
 	.handler = ota_status_get_handler,
 };
@@ -317,7 +318,7 @@ static esp_err_t ota_confirm_post_handler(httpd_req_t *req)
 }
 
 static const httpd_uri_t ota_confirm_uri = {
-	.uri = "/flash/confirm",
+	.uri = CONFIG_STREAM_ROUTE_FLASH "/confirm",
 	.method = HTTP_POST,
 	.handler = ota_confirm_post_handler,
 };
@@ -345,7 +346,7 @@ static esp_err_t ota_rollback_post_handler(httpd_req_t *req)
 }
 
 static const httpd_uri_t ota_rollback_uri = {
-	.uri = "/flash/rollback",
+	.uri = CONFIG_STREAM_ROUTE_FLASH "/rollback",
 	.method = HTTP_POST,
 	.handler = ota_rollback_post_handler,
 };
@@ -478,7 +479,8 @@ static esp_err_t ota_flash_receive(const ota_async_request_t *async_req,
 	ota_send_text(async_req->req,
 		      NULL,
 		      "firmware accepted; rebooting into pending image\n"
-		      "reconnect and POST /flash/confirm before the rollback timeout\n");
+		      "reconnect and POST " CONFIG_STREAM_ROUTE_FLASH
+		      "/confirm before the rollback timeout\n");
 	*restart_required = true;
 	result = ESP_OK;
 
@@ -566,7 +568,8 @@ esp_err_t ota_update_stack_init(void)
 		 */
 		ota_confirmation_pending_set(true);
 		ESP_LOGW(TAG,
-			 "running firmware is pending confirmation; POST /flash/confirm within %d seconds",
+			 "running firmware is pending confirmation; POST " CONFIG_STREAM_ROUTE_FLASH
+			 "/confirm within %d seconds",
 			 CONFIG_OTA_CONFIRM_TIMEOUT_SECONDS);
 		if (xTimerStart(s_confirmation_timer, 0) != pdPASS) {
 			return ESP_FAIL;

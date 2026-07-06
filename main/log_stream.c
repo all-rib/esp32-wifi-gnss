@@ -11,7 +11,6 @@
  * already used for POST /write in http_stream.c.
  */
 
-#include <errno.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -22,8 +21,8 @@
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
-#include "lwip/sockets.h"
 
+#include "http_util.h"
 #include "log_stream.h"
 
 #define LOG_RING_BUFFER_SIZE 4096
@@ -78,23 +77,6 @@ static int log_capture_vprintf(const char *format, va_list args)
 	return s_previous_vprintf != NULL ? s_previous_vprintf(format, args) : 0;
 }
 
-static bool log_client_is_connected(httpd_req_t *req)
-{
-	const int socket_fd = httpd_req_to_sockfd(req);
-	char byte;
-
-	const int received = recv(socket_fd, &byte, sizeof(byte), MSG_PEEK | MSG_DONTWAIT);
-	if (received == 0) {
-		return false;
-	}
-
-	if (received < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
-		return false;
-	}
-
-	return true;
-}
-
 static esp_err_t log_response_send(httpd_req_t *req)
 {
 	size_t last_sent;
@@ -144,7 +126,7 @@ static esp_err_t log_response_send(httpd_req_t *req)
 		}
 
 		ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(LOG_DISCONNECT_CHECK_MS));
-		if (!log_client_is_connected(req)) {
+		if (!http_client_is_connected(req)) {
 			ESP_LOGI(TAG, "log client disconnected");
 			return ESP_FAIL;
 		}
@@ -186,12 +168,12 @@ static esp_err_t log_get_handler(httpd_req_t *req)
 
 	httpd_resp_set_status(req, "409 Conflict");
 	httpd_resp_set_type(req, "text/plain");
-	httpd_resp_sendstr(req, "a /log client is already connected\n");
+	httpd_resp_sendstr(req, "a " CONFIG_STREAM_ROUTE_LOG " client is already connected\n");
 	return ESP_OK;
 }
 
 static const httpd_uri_t log_uri = {
-	.uri = "/log",
+	.uri = CONFIG_STREAM_ROUTE_LOG,
 	.method = HTTP_GET,
 	.handler = log_get_handler,
 };

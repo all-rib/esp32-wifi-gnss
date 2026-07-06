@@ -1,0 +1,12 @@
+menu "GNSS library"
+
+    config GNSS_SELECTION_WINDOW_MS
+        int "GNSS quality selection window in milliseconds"
+        range 100 60000
+        default 500
+        help
+            Publish the lowest-HDOP valid GGA/RMC pair received during each
+            fixed timer window. The default 500 ms window allows up to 2 Hz
+            output, but a window with no new valid pair publishes nothing.
+
+endmenu

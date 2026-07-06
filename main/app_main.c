@@ -6,9 +6,17 @@
  * explicit and gives future subsystems a small template to follow.
  */
 
+#include <inttypes.h>
+#include <string.h>
+
+#include "esp_chip_info.h"
 #include "esp_err.h"
+#include "esp_flash.h"
+#include "esp_mac.h"
 #include "esp_log.h"
+#include "esp_system.h"
 #include "nvs_flash.h"
+#include "sdkconfig.h"
 
 #include "app_version.h"
 #include "generic_task.h"
@@ -36,6 +44,51 @@ static void init_nvs(void)
 	ESP_ERROR_CHECK(err);
 }
 
+/*
+ * Print the hardware identity once at boot. The hardware test harness parses
+ * these lines from the UART transcript into its verbose batch log, so the
+ * "key: value" shape must stay stable.
+ */
+static void log_chip_info(void)
+{
+	esp_chip_info_t chip_info;
+	uint32_t flash_size = 0;
+	char features[48] = "";
+
+	esp_chip_info(&chip_info);
+	if (chip_info.features & CHIP_FEATURE_WIFI_BGN) {
+		strlcat(features, "WiFi/", sizeof(features));
+	}
+	if (chip_info.features & CHIP_FEATURE_BT) {
+		strlcat(features, "BT/", sizeof(features));
+	}
+	if (chip_info.features & CHIP_FEATURE_BLE) {
+		strlcat(features, "BLE/", sizeof(features));
+	}
+	if (chip_info.features & CHIP_FEATURE_IEEE802154) {
+		strlcat(features, "802.15.4/", sizeof(features));
+	}
+	size_t features_len = strlen(features);
+	if (features_len > 0) {
+		features[features_len - 1] = '\0';
+	}
+
+	ESP_LOGI(TAG, "chip: %s rev=v%d.%d cores=%d features=%s",
+		 CONFIG_IDF_TARGET,
+		 chip_info.revision / 100, chip_info.revision % 100,
+		 chip_info.cores, features);
+
+	if (esp_flash_get_size(NULL, &flash_size) == ESP_OK) {
+		ESP_LOGI(TAG, "flash: %" PRIu32 "MB %s",
+			 flash_size / (uint32_t)(1024 * 1024),
+			 (chip_info.features & CHIP_FEATURE_EMB_FLASH) ? "embedded" : "external");
+	} else {
+		ESP_LOGW(TAG, "flash: size query failed");
+	}
+
+	ESP_LOGI(TAG, "min free heap: %" PRIu32 " bytes", esp_get_minimum_free_heap_size());
+}
+
 void app_main(void)
 {
 	/*
@@ -51,7 +104,7 @@ void app_main(void)
 	/*
 	 * Start the LED indicator early so its five-blink startup sequence runs while
 	 * the remaining stacks initialize. The GNSS init task performs UART setup and
-	 * baud scan later so a disconnected antenna cannot delay Wi-Fi or HTTP.
+	 * baud scan later so a disconnected device cannot delay Wi-Fi or HTTP.
 	 */
 	ESP_ERROR_CHECK(generic_stack_init());
 	ESP_ERROR_CHECK(generic_stack_start_task());
@@ -66,11 +119,19 @@ void app_main(void)
 	 * booted OTA image may be awaiting explicit remote confirmation.
 	 */
 	ESP_ERROR_CHECK(ota_update_start_task());
-	ESP_ERROR_CHECK(wifi_ap_start_task());
 	ESP_ERROR_CHECK(gnss_stack_start_tasks());
 	ESP_ERROR_CHECK(http_stream_start_tasks());
 	ESP_ERROR_CHECK(log_stream_start_task());
 
+	log_chip_info();
+
+	/* Mirrors the *_start_task calls above; update both together. */
+	ESP_LOGI(TAG, "tasks: led,ota,gnss,http_stream,log_stream");
+
+	uint8_t mac[6];
+	ESP_ERROR_CHECK(esp_efuse_mac_get_default(mac));
+	ESP_LOGI(TAG, "chip MAC: %02x:%02x:%02x:%02x:%02x:%02x",
+		 mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
 	ESP_LOGI(TAG, "version:%s", app_version_string());
 	ESP_LOGI(TAG, APP_BOOT_NORMAL_MARKER);
 }
