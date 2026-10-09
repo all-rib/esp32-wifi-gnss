@@ -85,6 +85,14 @@ menu "ESP32 stream configuration"
             GET route running the UART2 hardware loopback test (TX wired to
             RX). tools/hardware_ota_test.py assumes the default.
 
+    config STREAM_ROUTE_INFO
+        string "HTTP route: device identity"
+        default "/info"
+        help
+            GET route reporting the device MAC addresses and firmware version
+            as key=value lines. The AgroLine tablet app reads it to learn which
+            physical antenna it is talking to.
+
     config STREAM_ROUTE_FLASH
         string "HTTP route: OTA firmware upload"
         default "/flash"

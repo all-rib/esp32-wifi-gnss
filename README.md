@@ -6,6 +6,7 @@ ESP-IDF SoftAP with GNSS read and mock-input endpoints:
 GET  http://192.168.4.1/stream
 GET  http://192.168.4.1/view
 GET  http://192.168.4.1/log
+GET  http://192.168.4.1/info
 POST http://192.168.4.1/write
 POST http://192.168.4.1/flash
 GET  http://192.168.4.1/flash/status
@@ -27,6 +28,13 @@ the same bounded worker pool but with content type `text/plain`, so a browser
 tab displays it live instead of downloading it; use `/stream` for a file/program
 to consume and `/view` to watch it in a browser. The `/write` endpoint
 temporarily replaces UART2 parser input with an uploaded GNSS mock stream.
+
+`/info` answers device identity as `key=value` lines, the same shape as
+`/flash/status`: `mac` (the factory base MAC, matching `esptool read_mac` and
+the per-device hardware-test logs), `mac_ap` (the SoftAP address, base+1) and
+`version`. A client joined to the SoftAP already sees `mac_ap` as its BSSID; the
+route exists so it can also learn the base MAC, which no radio ever advertises,
+and confirm that the device answering is the access point it is associated with.
 
 `/log` tails the same formatted output `idf.py monitor` prints over USB serial.
 `esp_log_set_vprintf()` installs a hook that copies every `ESP_LOGx` line into a

@@ -17,11 +17,13 @@
 #include "esp_check.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
+#include "esp_mac.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 
+#include "app_version.h"
 #include "generic_task.h"
 #include "gnss.h"
 #include "http_stream.h"
@@ -280,6 +282,55 @@ static const httpd_uri_t loopback_uri = {
 	.handler = loopback_get_handler,
 };
 
+/*
+ * Device identity, so a client can tell which physical antenna it reached.
+ *
+ * The ESP32 derives every radio address from one factory base MAC: station is
+ * the base, SoftAP is base+1, Bluetooth is base+2. A tablet joined to the
+ * SoftAP therefore sees `mac_ap` as its BSSID and never the base, so both are
+ * reported: `mac_ap` lets the caller confirm it is talking to the AP it is
+ * actually associated with, `mac` is the stable device identity that matches
+ * `esptool read_mac` and the per-device hardware-test logs.
+ *
+ * key=value lines, same shape as GET /flash/status and GET /gnss/loopback -
+ * the existing tooling parses that shape, so it stays the contract here.
+ */
+static esp_err_t info_get_handler(httpd_req_t *req)
+{
+	uint8_t base_mac[6] = { 0 };
+	uint8_t ap_mac[6] = { 0 };
+	char body[192];
+
+	const esp_err_t base_err = esp_read_mac(base_mac, ESP_MAC_WIFI_STA);
+	const esp_err_t ap_err = esp_read_mac(ap_mac, ESP_MAC_WIFI_SOFTAP);
+
+	if (base_err != ESP_OK || ap_err != ESP_OK) {
+		ESP_LOGE(TAG, "failed to read MAC addresses: base=%s ap=%s",
+			 esp_err_to_name(base_err), esp_err_to_name(ap_err));
+		httpd_resp_set_status(req, "500 Internal Server Error");
+		httpd_resp_set_type(req, "text/plain");
+		return httpd_resp_sendstr(req, "failed to read MAC addresses\n");
+	}
+
+	snprintf(body,
+		 sizeof(body),
+		 "mac=%02x:%02x:%02x:%02x:%02x:%02x\n"
+		 "mac_ap=%02x:%02x:%02x:%02x:%02x:%02x\n"
+		 "version=%s\n",
+		 base_mac[0], base_mac[1], base_mac[2], base_mac[3], base_mac[4], base_mac[5],
+		 ap_mac[0], ap_mac[1], ap_mac[2], ap_mac[3], ap_mac[4], ap_mac[5],
+		 app_version_string());
+
+	httpd_resp_set_type(req, "text/plain");
+	return httpd_resp_sendstr(req, body);
+}
+
+static const httpd_uri_t info_uri = {
+	.uri = CONFIG_STREAM_ROUTE_INFO,
+	.method = HTTP_GET,
+	.handler = info_get_handler,
+};
+
 static void http_stream_worker_task(void *arg)
 {
 	const uint8_t worker_index = *(uint8_t *)arg;
@@ -433,7 +484,12 @@ esp_err_t http_stream_stack_init(void)
 	 * station count and HTTP socket count are separate limits.
 	 */
 	config.lru_purge_enable = false;
-	config.max_uri_handlers = 10;
+	/*
+	 * Ten handlers are registered here (/stream, /view, /write,
+	 * /gnss/loopback, /info, four OTA routes, /log). Sized one above that so
+	 * adding the next route does not trip ESP_ERROR_CHECK at boot.
+	 */
+	config.max_uri_handlers = 11;
 	config.max_open_sockets = CONFIG_STREAM_MAX_HTTP_CLIENTS + 4;
 
 	httpd_handle_t server = NULL;
@@ -444,6 +500,7 @@ esp_err_t http_stream_stack_init(void)
 	ESP_ERROR_CHECK(httpd_register_uri_handler(server, &view_uri));
 	ESP_ERROR_CHECK(httpd_register_uri_handler(server, &write_uri));
 	ESP_ERROR_CHECK(httpd_register_uri_handler(server, &loopback_uri));
+	ESP_ERROR_CHECK(httpd_register_uri_handler(server, &info_uri));
 	ESP_ERROR_CHECK(ota_update_register_http_handlers(server));
 	ESP_ERROR_CHECK(log_stream_register_http_handlers(server));
 
