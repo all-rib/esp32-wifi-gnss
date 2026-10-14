@@ -1,5 +1,9 @@
 # ESP32 SoftAP byte stream
 
+New here? Start with [`docs/developer-guide.md`](docs/developer-guide.md): the
+whole system (hardware, tablet app, OTA, what must not change). AI agents:
+[`AGENTS.md`](AGENTS.md).
+
 ESP-IDF SoftAP with GNSS read and mock-input endpoints:
 
 ```text
