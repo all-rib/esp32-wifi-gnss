@@ -26,6 +26,10 @@
 #include "ota_update.h"
 #include "wifi_ap.h"
 
+#ifdef GNSS_SERIAL_SELFTEST
+void gnss_serial_selftest_start(void);
+#endif
+
 static const char *TAG = "app_main";
 
 static void init_nvs(void)
@@ -33,8 +37,9 @@ static void init_nvs(void)
 	esp_err_t err = nvs_flash_init();
 
 	/*
-	 * NVS can be incompatible after partition-table or ESP-IDF changes. Erasing
-	 * it is acceptable here because this firmware does not store user data yet.
+	 * These errors require rebuilding NVS after a partition-table or ESP-IDF
+	 * change. Recovery clears the saved BeiDou choice, so the firmware default
+	 * applies until an operator saves a new choice.
 	 */
 	if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
 		ESP_ERROR_CHECK(nvs_flash_erase());
@@ -134,4 +139,7 @@ void app_main(void)
 		 mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
 	ESP_LOGI(TAG, "version:%s", app_version_string());
 	ESP_LOGI(TAG, APP_BOOT_NORMAL_MARKER);
+#ifdef GNSS_SERIAL_SELFTEST
+	gnss_serial_selftest_start();
+#endif
 }

@@ -7,6 +7,10 @@ GET  http://192.168.4.1/stream
 GET  http://192.168.4.1/view
 GET  http://192.168.4.1/log
 GET  http://192.168.4.1/info
+GET  http://192.168.4.1/gnss/settings
+POST http://192.168.4.1/gnss/settings
+GET  http://192.168.4.1/gnss/config      (legacy)
+POST http://192.168.4.1/gnss/config      (legacy)
 POST http://192.168.4.1/write
 POST http://192.168.4.1/flash
 GET  http://192.168.4.1/flash/status
@@ -78,17 +82,185 @@ UART2 TX: GPIO17
 UART2 RX: GPIO16
 ```
 
-The scanner probes `4800`, `9600`, `19200`, `38400`, `57600`, and `115200`
-baud until the `gnss_init` task sees a checksum-valid NMEA sentence. It then
-launches the steady-state UART reader and starts the filter timer. The filter
-pairs each valid GGA sentence with the following valid RMC sentence and ranks
-pairs by the GGA HDOP value. Every `500 ms` by default, it publishes the best
-new pair seen in that window. A window without a new valid pair publishes
-nothing, so a `1 Hz` device still produces at most `1 Hz` output.
+The scanner probes `4800`, `9600`, `19200`, `34800`, `38400`, `57600`, and
+`115200` baud until it sees a checksum-valid NMEA sentence. It then starts the
+steady-state UART reader and the M10 configuration task.
+
+The ESP publishes the lowest-HDOP pair of every **N consecutive** GGA/RMC
+pairs, N being the **filtering index** (`ESP-FILTERING_INDEX`, 1..20). The
+tablet sets it at runtime through `/gnss/settings`, like the u-blox keys; it
+is stored with the set in NVS and never touches the module.
+`GNSS_SELECTION_PAIRS` (3) is only the default. `/stream` runs at the module's
+navigation rate / N: 10 Hz with N = 3 → ~3.3 Hz, with N = 5 → 2 Hz, while the
+module keeps computing at its full rate. Groups are counted in
+pairs, not time, so they stay aligned with the module's epochs. No-fix pairs
+(GGA quality 0, RMC status V) are forwarded unchanged: the tablet recognises an
+antenna by its NMEA and shows "connected, no GNSS signal" from them.
+Quality filtering by HDOP is the tablet's job (its own configurable filter).
+`GNSS_MAX_HDOP_TENTHS` can make the firmware discard real fixes above a limit,
+but it is 0 (off) by default: discarding leaves `/stream` silent while the fix
+stays poor, and the tablet treats ~4 s of silence as a lost antenna and
+reconnects. `fix_hz` counts only pairs where both GGA and RMC report a fix,
+before selection (it reflects the module, not the stream). No-fix pairs count
+as samples in a group, so the stream never goes silent; a real fix always wins
+over them because they carry HDOP 99.99. Setting `GNSS_SELECTION_WINDOW_MS`
+above zero replaces the count with a timer window (a 500 ms window caps
+output at 2 Hz, and a timer drifts against the module's epochs).
 
 The publication queue has length one and intentionally overwrites stale data.
 The HTTP dispatcher fans that newest value out to both stream workers, so one
 client cannot consume data that another client still needs.
+
+### GNSS module configuration
+
+`components/gnss/gnss_m10.c` is the **catalog** of the 37 u-blox M10 keys this firmware
+may read and write: key ID, size, u-blox name, allowed values and a firmware
+default. The **desired values belong to the tablet** (see "GNSS settings sync"
+below). The device stores the last set the tablet applied in NVS (`gnss` /
+`settings`, key-ID/value pairs) and reapplies it at every boot, so the module
+is configured before a tablet connects. Until a tablet has sent a set, the
+firmware defaults apply: 115200 baud, 10 Hz, GPS, Galileo, QZSS and BeiDou B1C,
+with GLONASS, SBAS and unused output messages off.
+
+Every pass reads the module's RAM, writes only the keys that differ (output
+messages, then baud, then navigation, then all signal keys together) and reads
+everything back. Writes go to the RAM layer only: never BBR, flash or the OTP
+message, so a module power cycle returns it to its own saved configuration and
+the ESP reapplies the set. The requested rate is not proof of the achieved fix
+rate; check `fix_hz`.
+
+### GNSS settings sync (tablet-driven)
+
+`GET /gnss/settings` reads every catalog key from the module now, plus the
+ESP-side `ESP-FILTERING_INDEX` (always reported, even when the module is
+silent; a POST that changes only it does not touch the module):
+
+```text
+module=ok
+rate_hz=10
+fix_hz=9.8
+CFG-UART1INPROT-UBX=1
+...
+CFG-RATE-MEAS=100
+...
+CFG-SIGNAL-QZSS_L1CA_ENA=1
+```
+
+A key the module firmware does not know reads `NAME=unsupported`. If the
+module does not answer: `503` with `module=not_responding` and no key lines.
+During a configuration pass: `409`.
+
+`module=ok` means the module answered, even if it refused a value: refused
+keys simply read back different. `module=not_responding` means it was silent,
+so nothing was written and a client may send the same set again. The tablet
+relies on that distinction to retry silent writes but never repeat refused
+ones.
+
+`POST /gnss/settings` takes `NAME=value` lines (any subset of the catalog), or
+the single line `reset`:
+
+```sh
+curl --data-binary $'CFG-SIGNAL-BDS_ENA=0\nCFG-RATE-MEAS=200' http://192.168.4.1/gnss/settings
+curl --data-binary 'reset' http://192.168.4.1/gnss/settings
+```
+
+Every line is validated before anything is applied (`400` names the first bad
+line). The values are merged into the stored set, saved in NVS, applied, and
+the response carries the read-back in the GET format: `200` when every posted
+key reads back equal, `503` when the set was saved but the module did not
+confirm, `409` during another pass. `reset` erases the stored set so the
+firmware defaults apply again.
+
+| Keys | Allowed values |
+| --- | --- |
+| `*_ENA`, `*INPROT*`, `*OUTPROT*`, `CFG-NAVSPG-INIFIX3D` | 0, 1 |
+| `CFG-MSGOUT-*` (output rate per epoch) | 0..255 |
+| `CFG-UART1-BAUDRATE` | 9600, 19200, 38400, 57600, 115200, 230400 |
+| `CFG-RATE-MEAS` (ms) | 25..10000 |
+| `CFG-RATE-NAV` | 1..127 |
+| `CFG-NAVSPG-DYNMODEL` | 0, 2..12 |
+| `CFG-NAVSPG-FIXMODE` | 1..3 |
+| `CFG-NAVSPG-INFIL_MINELEV` (degrees, signed) | -90..90 |
+| `CFG-NAVSPG-OUTFIL_PDOP` (x0.1) | 1..1000 |
+| `CFG-NAVSPG-OUTFIL_PACC` (m) | 1..10000 |
+| `ESP-FILTERING_INDEX` (ESP-side, best of N pairs) | 1..20 |
+
+A baud change is applied with switch-and-confirm (NMEA plus read-back at the
+new rate). A change to any `CFG-SIGNAL-*` key restarts the module's GNSS
+engine; `/stream` pauses for 1-2 s. The tablet app keeps its desired values in
+`unity-gps/Assets/Resources/GnssSettings/m10.json` and runs read → compare →
+write differences → read back on every antenna connect.
+
+### Legacy BeiDou route
+
+`/gnss/config` predates `/gnss/settings` and is kept for older app builds; it
+maps onto `CFG-SIGNAL-BDS_ENA` in the stored set. `GET /gnss/config` returns
+plain `key=value` lines:
+
+```text
+beidou=1
+beidou_saved=0
+rate_hz=10
+fix_hz=9.8
+module=ok
+```
+
+`rate_hz` comes from the module's verified navigation period. `fix_hz` counts
+valid physical UART fixes over the preceding 10 seconds, before output
+selection; HTTP mocks are excluded. The first 10 seconds include the initial
+zero history. It remains zero without valid fixes, even if the receiver emits
+NMEA at 10 Hz. `module` is `ok`, `configuring`, or `not_responding`.
+
+Save the BeiDou choice in the ESP's NVS and apply it to the module:
+
+```sh
+curl --data-binary 'beidou=0' http://192.168.4.1/gnss/config
+curl --data-binary 'beidou=1' http://192.168.4.1/gnss/config
+curl --data-binary 'beidou=default' http://192.168.4.1/gnss/config
+```
+
+`default` sets `CFG-SIGNAL-BDS_ENA` back to `GNSS_M10_BEIDOU_DEFAULT` in the
+stored set. The module's own persistent configuration is not changed; the ESP
+reapplies the stored set on boot. A signal change restarts the GNSS engine,
+so valid stream output pauses while it reacquires a fix.
+
+A confirmed update returns 200. A saved choice whose module did not confirm
+returns 503 with the status body. Invalid bodies return 400; concurrent
+configuration returns 409; persistence failures return a server error. Bodies
+are limited to 64 bytes. Firmware without this route returns 404, which makes
+the tablet hide the BeiDou control.
+
+Host checks for UBX, configuration, body parsing, and valid-fix counting:
+
+```sh
+make -C tools/test
+```
+
+These checks do not establish UART wiring, module acknowledgements, achieved
+navigation rate, or tablet behavior on physical hardware.
+
+For a serial-only bench test, build a separate diagnostic image:
+
+```sh
+source ~/.espressif/tools/activate_idf_v6.0.1.sh
+cmake -S . -B build/gnss-serial-selftest -G Ninja \
+  -DGNSS_SERIAL_SELFTEST=ON -DSTREAM_APP_VERSION_FLAVOR=gnss-serial-selftest
+ninja -C build/gnss-serial-selftest
+```
+
+`tools/test/gnss_serial_selftest.c` is linked only when that option is on.
+On a board already flashed with this project's partition layout, program its
+application image at `0x10000` and watch the USB serial console. It saves BeiDou
+off, reboots and verifies it, saves on, reboots and verifies it, then restores
+the original saved choice or firmware-default selection and verifies another
+reboot. Success prints `GNSS_SERIAL_SELFTEST_PASS`. A failed check prints
+`GNSS_SERIAL_SELFTEST_FAIL` and attempts to restore the original choice.
+The test requests software reboots itself; do not power-cycle it mid-test.
+
+Restore the regular image from `build/esp32_wifi_stream.bin` afterward.
+`GNSS_SERIAL_SELFTEST` defaults to OFF and must stay off for release images.
+This exercises the GNSS API used by HTTP; it does not establish HTTP transport
+or tablet UI behavior.
 
 ### GNSS mock input
 

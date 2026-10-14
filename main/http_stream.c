@@ -12,7 +12,9 @@
  */
 
 #include <stdbool.h>
+#include <stdlib.h>
 #include <stdint.h>
+#include <string.h>
 
 #include "esp_check.h"
 #include "esp_http_server.h"
@@ -331,6 +333,262 @@ static const httpd_uri_t info_uri = {
 	.handler = info_get_handler,
 };
 
+/*
+ * GNSS module configuration (antenna <-> tablet contract): GET reports the
+ * state, POST changes and saves the BeiDou choice. Both bodies are plain
+ * key=value text; see gnss_config_text.h and README "GNSS module
+ * configuration".
+ */
+#define GNSS_CONFIG_POST_WAIT_MS 4500
+
+static esp_err_t gnss_config_send_status(httpd_req_t *req, const char *status_line,
+					 const gnss_config_status_t *status)
+{
+	char body[GNSS_CONFIG_STATUS_TEXT_MAX];
+
+	if (gnss_config_status_format(body, sizeof(body), status) == 0) {
+		return httpd_resp_send_500(req);
+	}
+
+	httpd_resp_set_status(req, status_line);
+	httpd_resp_set_type(req, "text/plain");
+	httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+	return httpd_resp_sendstr(req, body);
+}
+
+static esp_err_t gnss_config_get_handler(httpd_req_t *req)
+{
+	gnss_config_status_t status;
+
+	gnss_config_status_get(&status);
+	ESP_LOGI(TAG, "GET %s: beidou=%d saved=%d module=%s", req->uri, status.beidou ? 1 : 0,
+		 status.beidou_saved ? 1 : 0, gnss_module_state_name(status.module));
+	return gnss_config_send_status(req, HTTPD_200, &status);
+}
+
+static esp_err_t gnss_config_send_error(httpd_req_t *req, const char *status_line,
+					const char *reason)
+{
+	httpd_resp_set_status(req, status_line);
+	httpd_resp_set_type(req, "text/plain");
+	httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+	return httpd_resp_sendstr(req, reason);
+}
+
+static esp_err_t gnss_config_post_handler(httpd_req_t *req)
+{
+	char body[GNSS_CONFIG_BODY_MAX_LEN];
+	size_t received = 0;
+	gnss_beidou_choice_t choice;
+	const char *reason = NULL;
+
+	if (req->content_len > GNSS_CONFIG_BODY_MAX_LEN) {
+		return gnss_config_send_error(req, "400 Bad Request",
+					      "body too long (max 64 bytes)\n");
+	}
+
+	while (received < req->content_len) {
+		const int ret = httpd_req_recv(req, body + received, req->content_len - received);
+		if (ret == HTTPD_SOCK_ERR_TIMEOUT) {
+			continue;
+		}
+		if (ret <= 0) {
+			return ESP_FAIL;
+		}
+		received += (size_t)ret;
+	}
+
+	if (!gnss_config_body_parse(body, received, &choice, &reason)) {
+		ESP_LOGW(TAG, "POST %s rejected: %.*s", req->uri, (int)received, body);
+		return gnss_config_send_error(req, "400 Bad Request", reason);
+	}
+	ESP_LOGI(TAG, "POST %s: %.*s", req->uri, (int)received, body);
+
+	/*
+	 * Blocks this request for at most a few seconds while the module is
+	 * reconfigured (a signal change restarts its GNSS engine). /stream and
+	 * /view are served by their own worker tasks and keep flowing.
+	 */
+	gnss_config_status_t status;
+	const esp_err_t err = gnss_config_beidou_set(choice,
+						      pdMS_TO_TICKS(GNSS_CONFIG_POST_WAIT_MS),
+						      &status);
+	ESP_LOGI(TAG, "POST %s result: %s", req->uri, esp_err_to_name(err));
+	if (err == ESP_ERR_INVALID_STATE) {
+		return gnss_config_send_error(req, "409 Conflict",
+					      "GNSS reconfiguration already running\n");
+	}
+	if (err == ESP_OK) {
+		return gnss_config_send_status(req, HTTPD_200, &status);
+	}
+	if (err == ESP_FAIL || err == ESP_ERR_TIMEOUT) {
+		/* Saved; the module did not confirm. Contract: report not_responding. */
+		status.module = GNSS_MODULE_NOT_RESPONDING;
+		return gnss_config_send_status(req, "503 Service Unavailable", &status);
+	}
+
+	ESP_LOGE(TAG, "saving BeiDou choice failed: %s", esp_err_to_name(err));
+	return httpd_resp_send_500(req);
+}
+
+static const httpd_uri_t gnss_config_get_uri = {
+	.uri = CONFIG_STREAM_ROUTE_GNSS_CONFIG,
+	.method = HTTP_GET,
+	.handler = gnss_config_get_handler,
+};
+
+static const httpd_uri_t gnss_config_post_uri = {
+	.uri = CONFIG_STREAM_ROUTE_GNSS_CONFIG,
+	.method = HTTP_POST,
+	.handler = gnss_config_post_handler,
+};
+
+/*
+ * GNSS module settings, tablet-driven (contract v2). GET reads every catalog
+ * key from the module; POST stores NAME=value lines, applies and reads back.
+ * See gnss_config_text.h and README "GNSS settings sync".
+ */
+#define GNSS_SETTINGS_WAIT_MS 4500
+
+static esp_err_t gnss_settings_send(httpd_req_t *req, const char *status_line,
+				    const gnss_settings_snapshot_t *snapshot)
+{
+	char *body = malloc(GNSS_SETTINGS_TEXT_MAX);
+	if (body == NULL) {
+		return httpd_resp_send_500(req);
+	}
+
+	const size_t len = gnss_settings_format(body, GNSS_SETTINGS_TEXT_MAX, snapshot);
+	esp_err_t err;
+	if (len == 0) {
+		err = httpd_resp_send_500(req);
+	} else {
+		httpd_resp_set_status(req, status_line);
+		httpd_resp_set_type(req, "text/plain");
+		httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+		err = httpd_resp_send(req, body, (ssize_t)len);
+	}
+	free(body);
+	return err;
+}
+
+static esp_err_t gnss_settings_get_handler(httpd_req_t *req)
+{
+	gnss_settings_snapshot_t *snapshot = calloc(1, sizeof(*snapshot));
+	if (snapshot == NULL) {
+		return httpd_resp_send_500(req);
+	}
+
+	const esp_err_t err = gnss_settings_read(snapshot, pdMS_TO_TICKS(GNSS_SETTINGS_WAIT_MS));
+	ESP_LOGI(TAG, "GET %s: %s, module=%s", req->uri, esp_err_to_name(err),
+		 gnss_module_state_name(snapshot->module));
+
+	esp_err_t sent;
+	if (err == ESP_ERR_INVALID_STATE) {
+		sent = gnss_config_send_error(req, "409 Conflict",
+					      "GNSS configuration pass running; retry\n");
+	} else if (err == ESP_OK) {
+		sent = gnss_settings_send(req, HTTPD_200, snapshot);
+	} else {
+		/* Contract: 503 carries no key lines. */
+		memset(snapshot->state, 0, sizeof(snapshot->state));
+		snapshot->module = GNSS_MODULE_NOT_RESPONDING;
+		sent = gnss_settings_send(req, "503 Service Unavailable", snapshot);
+	}
+	free(snapshot);
+	return sent;
+}
+
+static esp_err_t gnss_settings_post_handler(httpd_req_t *req)
+{
+	char reason[GNSS_SETTINGS_REASON_MAX];
+	uint32_t values[GNSS_M10_MAX_SETTINGS] = { 0 };
+	bool present[GNSS_M10_MAX_SETTINGS] = { false };
+	bool reset = false;
+	uint32_t filter_index = 0;
+	bool filter_present = false;
+
+	if (req->content_len > GNSS_SETTINGS_BODY_MAX_LEN) {
+		return gnss_config_send_error(req, "400 Bad Request", "body too long (max 2048 bytes)\n");
+	}
+
+	char *body = malloc(req->content_len + 1);
+	gnss_settings_snapshot_t *snapshot = calloc(1, sizeof(*snapshot));
+	if (body == NULL || snapshot == NULL) {
+		free(body);
+		free(snapshot);
+		return httpd_resp_send_500(req);
+	}
+
+	size_t received = 0;
+	while (received < req->content_len) {
+		const int ret = httpd_req_recv(req, body + received, req->content_len - received);
+		if (ret == HTTPD_SOCK_ERR_TIMEOUT) {
+			continue;
+		}
+		if (ret <= 0) {
+			free(body);
+			free(snapshot);
+			return ESP_FAIL;
+		}
+		received += (size_t)ret;
+	}
+
+	if (!gnss_settings_parse(body, received, values, present, &reset, &filter_index,
+				 &filter_present, reason, sizeof(reason))) {
+		ESP_LOGW(TAG, "POST %s rejected: %s", req->uri, reason);
+		free(body);
+		free(snapshot);
+		return gnss_config_send_error(req, "400 Bad Request", reason);
+	}
+
+	size_t keys = 0;
+	for (size_t i = 0; i < GNSS_M10_MAX_SETTINGS; i++) {
+		keys += present[i] ? 1 : 0;
+	}
+	ESP_LOGI(TAG, "POST %s: %s%u keys%s", req->uri, reset ? "reset, " : "", (unsigned)keys,
+		 filter_present ? " + filtering index" : "");
+	free(body);
+
+	const esp_err_t err = gnss_settings_apply(values, present, reset, filter_index, filter_present,
+						  pdMS_TO_TICKS(GNSS_SETTINGS_WAIT_MS), snapshot);
+	ESP_LOGI(TAG, "POST %s result: %s", req->uri, esp_err_to_name(err));
+
+	esp_err_t sent;
+	if (err == ESP_ERR_INVALID_STATE) {
+		sent = gnss_config_send_error(req, "409 Conflict",
+					      "GNSS configuration pass running; retry\n");
+	} else if (err == ESP_OK) {
+		sent = gnss_settings_send(req, HTTPD_200, snapshot);
+	} else if (err == ESP_FAIL || err == ESP_ERR_TIMEOUT) {
+		sent = gnss_settings_send(req, "503 Service Unavailable", snapshot);
+	} else {
+		ESP_LOGE(TAG, "saving GNSS settings failed: %s", esp_err_to_name(err));
+		sent = httpd_resp_send_500(req);
+	}
+	free(snapshot);
+	return sent;
+}
+
+static const httpd_uri_t gnss_settings_get_uri = {
+	.uri = CONFIG_STREAM_ROUTE_GNSS_SETTINGS,
+	.method = HTTP_GET,
+	.handler = gnss_settings_get_handler,
+};
+
+static const httpd_uri_t gnss_settings_post_uri = {
+	.uri = CONFIG_STREAM_ROUTE_GNSS_SETTINGS,
+	.method = HTTP_POST,
+	.handler = gnss_settings_post_handler,
+};
+
+/* Logs requests for routes this firmware does not serve (e.g. /info from newer apps). */
+static esp_err_t http_not_found_handler(httpd_req_t *req, httpd_err_code_t error)
+{
+	ESP_LOGI(TAG, "%s %s: 404 (no such route)", http_method_str(req->method), req->uri);
+	return httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "no such route");
+}
+
 static void http_stream_worker_task(void *arg)
 {
 	const uint8_t worker_index = *(uint8_t *)arg;
@@ -485,11 +743,12 @@ esp_err_t http_stream_stack_init(void)
 	 */
 	config.lru_purge_enable = false;
 	/*
-	 * Ten handlers are registered here (/stream, /view, /write,
-	 * /gnss/loopback, /info, four OTA routes, /log). Sized one above that so
-	 * adding the next route does not trip ESP_ERROR_CHECK at boot.
+	 * Fourteen handlers are registered below (/stream, /view, /write,
+	 * /gnss/loopback, /info, GET+POST /gnss/config, GET+POST /gnss/settings,
+	 * four OTA routes, /log). Sized with headroom so the next route does not
+	 * trip ESP_ERROR_CHECK at boot.
 	 */
-	config.max_uri_handlers = 11;
+	config.max_uri_handlers = 16;
 	config.max_open_sockets = CONFIG_STREAM_MAX_HTTP_CLIENTS + 4;
 
 	httpd_handle_t server = NULL;
@@ -501,6 +760,11 @@ esp_err_t http_stream_stack_init(void)
 	ESP_ERROR_CHECK(httpd_register_uri_handler(server, &write_uri));
 	ESP_ERROR_CHECK(httpd_register_uri_handler(server, &loopback_uri));
 	ESP_ERROR_CHECK(httpd_register_uri_handler(server, &info_uri));
+	ESP_ERROR_CHECK(httpd_register_uri_handler(server, &gnss_config_get_uri));
+	ESP_ERROR_CHECK(httpd_register_uri_handler(server, &gnss_config_post_uri));
+	ESP_ERROR_CHECK(httpd_register_uri_handler(server, &gnss_settings_get_uri));
+	ESP_ERROR_CHECK(httpd_register_uri_handler(server, &gnss_settings_post_uri));
+	ESP_ERROR_CHECK(httpd_register_err_handler(server, HTTPD_404_NOT_FOUND, http_not_found_handler));
 	ESP_ERROR_CHECK(ota_update_register_http_handlers(server));
 	ESP_ERROR_CHECK(log_stream_register_http_handlers(server));
 

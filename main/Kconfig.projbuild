@@ -93,6 +93,24 @@ menu "ESP32 stream configuration"
             as key=value lines. The AgroLine tablet app reads it to learn which
             physical antenna it is talking to.
 
+    config STREAM_ROUTE_GNSS_CONFIG
+        string "HTTP route: GNSS module configuration"
+        default "/gnss/config"
+        help
+            GET reports the u-blox module state (beidou, beidou_saved, rate_hz,
+            fix_hz, module) as key=value lines. POST with body beidou=0,
+            beidou=1 or beidou=default changes and saves the BeiDou choice.
+            Kept for tablet app builds that predate /gnss/settings.
+
+    config STREAM_ROUTE_GNSS_SETTINGS
+        string "HTTP route: GNSS module settings (tablet-driven)"
+        default "/gnss/settings"
+        help
+            GET reads every u-blox key of the catalog from the module's RAM;
+            POST writes NAME=value lines (or "reset") into the device's stored
+            set, applies it and reads back. The AgroLine tablet app uses the
+            default path to keep the module at the values in its settings file.
+
     config STREAM_ROUTE_FLASH
         string "HTTP route: OTA firmware upload"
         default "/flash"

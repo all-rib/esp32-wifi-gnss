@@ -1,12 +1,114 @@
 menu "GNSS library"
 
     config GNSS_SELECTION_WINDOW_MS
-        int "GNSS quality selection window in milliseconds"
-        range 100 60000
-        default 500
+        int "GNSS quality selection window in milliseconds (0 = count-based)"
+        range 0 60000
+        default 0
         help
-            Publish the lowest-HDOP valid GGA/RMC pair received during each
-            fixed timer window. The default 500 ms window allows up to 2 Hz
-            output, but a window with no new valid pair publishes nothing.
+            0 (default): count-based selection, see GNSS_SELECTION_PAIRS.
+
+            Above 0: publish only the lowest-HDOP pair of each fixed timer
+            window. A 500 ms window caps output at 2 Hz, and a window with no
+            valid pair publishes nothing. Windows are not aligned with module
+            epochs, so a window close to the epoch period alternates between
+            empty and doubled windows.
+
+    config GNSS_SELECTION_PAIRS
+        int "Publish the best of every N GGA+RMC pairs"
+        range 1 20
+        default 3
+        depends on GNSS_SELECTION_WINDOW_MS = 0
+        help
+            The lowest-HDOP pair of every N consecutive pairs is published, so
+            /stream runs at the module's navigation rate / N: 10 Hz / 3 = 3.3 Hz.
+            Counting pairs instead of time keeps every group aligned with the
+            module's epochs (a timer window drifts against them and
+            alternates between empty and doubled windows). No-fix pairs count
+            as samples, so the stream never goes silent; a real fix always
+            wins over them because no-fix pairs carry HDOP 99.99.
+            N = 1 publishes every pair. fix_hz counts fixes before selection.
+
+    config GNSS_MAX_HDOP_TENTHS
+        int "Maximum accepted HDOP, in tenths (0 = no limit)"
+        range 0 990
+        default 0
+        help
+            0 (default): every GGA+RMC pair is forwarded and the tablet app
+            filters by HDOP itself (its own configurable filter). Above 0:
+            real fixes whose HDOP exceeds this value / 10 are discarded.
+
+            Discarding makes /stream silent while the fix stays poor, and the
+            tablet treats about 4 s of silence as a lost antenna and
+            reconnects; that is why the limit is off by default. No-fix pairs
+            (GGA quality 0, RMC status V) are always forwarded. If enabled,
+            keep it at 14 or above: tools/hardware_ota_test.py injects mock
+            fixes with HDOP 1.4, 1.0 and 0.6.
+
+    menu "u-blox M10 module configuration"
+
+        config GNSS_M10_CONFIGURE
+            bool "Configure the u-blox M10 module at boot"
+            default y
+            help
+                After the UART baud lock, read the module's RAM configuration
+                over UBX, write only the settings that differ from the table in
+                components/gnss/gnss_m10.c, and verify them. RAM layer only: the module's
+                own saved configuration is never modified. Disable to stream
+                whatever the module is already configured to output.
+
+        config GNSS_M10_NAV_RATE_HZ
+            int "Navigation rate in Hz"
+            range 1 25
+            default 10
+            help
+                Written as CFG-RATE-MEAS = 1000 / rate ms. The MAX-M10S data
+                sheet (R08) gives, at the default CPU clock: GPS+Galileo 10 Hz,
+                GPS+Galileo+BeiDou B1C 8 Hz, +GLONASS 6 Hz, all four 4 Hz.
+                10 Hz with BeiDou is deliberately being tested in southern
+                Brazil, where fewer BeiDou satellites are visible; check
+                fix_hz in GET /gnss/config.
+
+        config GNSS_M10_BEIDOU_DEFAULT
+            bool "BeiDou (B1C) enabled by default"
+            default y
+            help
+                Used when no choice was saved through POST /gnss/config.
+                GPS, Galileo and QZSS are always on; GLONASS and SBAS are off.
+
+        config GNSS_M10_DYNMODEL
+            int "Dynamic platform model (CFG-NAVSPG-DYNMODEL)"
+            range 0 12
+            default 4
+            help
+                0 portable, 2 stationary, 3 pedestrian, 4 automotive (default,
+                tractors), 5 sea. Use 2 for a fixed reference installation.
+
+        config GNSS_M10_MIN_ELEV_DEG
+            int "Minimum satellite elevation in degrees"
+            range 0 60
+            default 10
+            help
+                CFG-NAVSPG-INFIL_MINELEV. Satellites below it are not used:
+                low signals are noisy and multipath-prone. u-blox default 5.
+
+        config GNSS_M10_PDOP_MASK_TENTHS
+            int "PDOP output mask, in tenths"
+            range 10 250
+            default 50
+            help
+                CFG-NAVSPG-OUTFIL_PDOP. Fixes with a worse PDOP are reported
+                by the module as invalid (GGA quality 0) and then discarded
+                by the firmware. u-blox default 250 (25.0).
+
+        config GNSS_M10_PACC_MASK_M
+            int "Position accuracy output mask in metres"
+            range 1 100
+            default 10
+            help
+                CFG-NAVSPG-OUTFIL_PACC. Fixes whose estimated accuracy is worse
+                are reported as invalid. u-blox default 100. 3-5 m is stricter
+                but drops more fixes under trees or near buildings.
+
+    endmenu
 
 endmenu
