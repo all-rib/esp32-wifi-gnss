@@ -8,10 +8,29 @@ SHELL := /usr/bin/bash
 #   make flash PORT=/dev/ttyUSB1
 #   make monitor BAUD=115200
 IDF_ACTIVATE ?= $(HOME)/.espressif/tools/activate_idf_v6.0.1.sh
+
+# PROFILE=bench (default) builds the bench network, esp32_wifi, from the
+# project sdkconfig. PROFILE=field builds the field network, AgroLine-GNSS
+# (sdkconfig.field), in its own build directory with its own sdkconfig, so
+# the two never share configuration:
+#
+#   make build PROFILE=field
+PROFILE ?= bench
+ifeq ($(PROFILE),field)
+BUILD_DIR ?= build-field
+CMAKE_PROFILE_ARGS = -DSDKCONFIG="$(abspath $(BUILD_DIR))/sdkconfig" -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.field"
+TEST_WIFI_SSID ?= AgroLine-GNSS
+TEST_WIFI_PASSWORD ?= agroline123
+else ifeq ($(PROFILE),bench)
+CMAKE_PROFILE_ARGS =
+else
+$(error PROFILE must be bench or field)
+endif
+
 BUILD_DIR ?= build
 TEST_BUILD_ROOT ?= $(BUILD_DIR)/hardware-tests
 TEST_BASE_URL ?= http://192.168.4.1
-TEST_WIFI_SSID ?= esp32-stream
+TEST_WIFI_SSID ?= esp32_wifi
 TEST_WIFI_PASSWORD ?= esp32stream
 TEST_WIFI_IFACE ?= wlan0
 TEST_PROGRESS ?= auto
@@ -60,6 +79,7 @@ help:
 		'make test-hardware-batch    Flash and test each ESP until Ctrl+C, then print summary' \
 		'make menuconfig             Open ESP-IDF configuration UI' \
 		'make size                   Print firmware size information' \
+		'make build PROFILE=field    Field network AgroLine-GNSS, built in build-field/' \
 		'' \
 		'Overrides:' \
 		'  make flash PORT=/dev/ttyUSB1' \
@@ -70,7 +90,7 @@ configure: $(BUILD_DIR)/build.ninja
 
 $(BUILD_DIR)/build.ninja: CMakeLists.txt main/CMakeLists.txt main/Kconfig.projbuild
 	source "$(IDF_ACTIVATE)"
-	cmake -S . -B "$(BUILD_DIR)" -G Ninja
+	cmake -S . -B "$(BUILD_DIR)" -G Ninja $(CMAKE_PROFILE_ARGS)
 
 build: configure
 	source "$(IDF_ACTIVATE)"

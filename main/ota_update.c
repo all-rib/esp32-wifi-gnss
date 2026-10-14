@@ -27,6 +27,7 @@
 #include "esp_ota_ops.h"
 #include "esp_partition.h"
 #include "esp_system.h"
+#include "esp_task_wdt.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
@@ -138,6 +139,32 @@ static bool ota_sha256_header_parse(httpd_req_t *req, uint8_t output[OTA_SHA256_
 	}
 
 	return true;
+}
+
+/*
+ * While a new image is unconfirmed, a starved task watchdog resets the chip
+ * instead of only printing a warning. A reset before confirmation is a
+ * rollback, so an image that hangs a core (and with it the confirmation timer)
+ * cannot leave the device stuck until someone power-cycles it. Confirmation
+ * restores the normal warn-only behavior.
+ */
+static void ota_task_wdt_panic_set(bool panic)
+{
+	esp_task_wdt_config_t config = {
+		.timeout_ms = CONFIG_ESP_TASK_WDT_TIMEOUT_S * 1000,
+		.idle_core_mask = 0,
+		.trigger_panic = panic,
+	};
+#if CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU0
+	config.idle_core_mask |= 1 << 0;
+#endif
+#if CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU1 && CONFIG_FREERTOS_NUMBER_OF_CORES > 1
+	config.idle_core_mask |= 1 << 1;
+#endif
+	const esp_err_t err = esp_task_wdt_reconfigure(&config);
+	if (err != ESP_OK) {
+		ESP_LOGW(TAG, "task watchdog panic=%d not applied: %s", panic, esp_err_to_name(err));
+	}
 }
 
 static void ota_restart_callback(TimerHandle_t timer)
@@ -313,6 +340,7 @@ static esp_err_t ota_confirm_post_handler(httpd_req_t *req)
 
 	ota_confirmation_pending_set(false);
 	xTimerStop(s_confirmation_timer, 0);
+	ota_task_wdt_panic_set(false);
 	ESP_LOGI(TAG, "running firmware confirmed");
 	return ota_send_text(req, NULL, "running firmware confirmed\n");
 }
@@ -574,6 +602,7 @@ esp_err_t ota_update_stack_init(void)
 		if (xTimerStart(s_confirmation_timer, 0) != pdPASS) {
 			return ESP_FAIL;
 		}
+		ota_task_wdt_panic_set(true);
 	}
 
 	return ESP_OK;

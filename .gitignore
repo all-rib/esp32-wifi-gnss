@@ -1,4 +1,5 @@
 build/
+build-field/
 sdkconfig
 sdkconfig.old
 __pycache__/

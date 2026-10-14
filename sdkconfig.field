@@ -1,0 +1,4 @@
+# Field antennas: the network the AgroLine tablet looks for in the field.
+# Applied on top of sdkconfig.defaults by `make build PROFILE=field`.
+CONFIG_STREAM_WIFI_SSID="AgroLine-GNSS"
+CONFIG_STREAM_WIFI_PASSWORD="agroline123"

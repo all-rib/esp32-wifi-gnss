@@ -2,16 +2,19 @@ menu "ESP32 stream configuration"
 
     config STREAM_WIFI_SSID
         string "Wi-Fi SSID"
-        default "esp32-stream"
+        default "esp32_wifi"
         help
-            SSID advertised by the ESP32 access point.
+            SSID advertised by the ESP32 access point. The default is the bench
+            network; field antennas use AgroLine-GNSS (make build PROFILE=field,
+            see sdkconfig.field). The tablet app knows both networks.
 
     config STREAM_WIFI_PASSWORD
         string "Wi-Fi password"
         default "esp32stream"
         help
             WPA2 password for the ESP32 access point. Leave empty for an open
-            access point.
+            access point. The tablet app needs the password of every network
+            it should rejoin by itself after an OTA restart.
 
     config STREAM_WIFI_CHANNEL
         int "Wi-Fi channel"
@@ -123,10 +126,11 @@ menu "ESP32 stream configuration"
     config OTA_CONFIRM_TIMEOUT_SECONDS
         int "OTA confirmation timeout in seconds"
         range 10 600
-        default 60
+        default 180
         help
             A newly booted OTA image must receive POST /flash/confirm before
             this timeout expires. Otherwise the device reboots and ESP-IDF's
-            bootloader rolls back to the previous working application.
+            bootloader rolls back to the previous working application. The
+            tablet needs time to rejoin the access point after the restart.
 
 endmenu

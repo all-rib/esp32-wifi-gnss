@@ -335,7 +335,13 @@ two quick toggles because each client receives its own copy.
 This board was detected as an `ESP32-D0WD-V3` with `4 MB` of flash. The project
 uses ESP-IDF's standard two-slot OTA partition table: a factory application,
 `ota_0`, and `ota_1`. Each application slot is `1048576` bytes. The current
-build occupies `857856` bytes and leaves `190720` bytes of slot headroom.
+build occupies `882400` bytes and leaves `166176` bytes of slot headroom.
+
+The firmware version is `PROJECT_VER` (`a.b.c`) in the top-level
+`CMakeLists.txt`. `GET /flash/status`, `GET /info` and the boot log report it as
+`<a.b.c>+<ELF SHA-256 prefix>-<flavor>`, for example `1.3.0+9048d9a02-main`.
+The AgroLine tablet app offers an update only when the image it carries has a
+higher `a.b.c` than the device, so raise the version for every release.
 
 Flash this layout over USB once before trying remote updates:
 
@@ -360,7 +366,7 @@ application image for one OTA slot. Do not upload the `.elf`, bootloader,
 partition table, `ota_data_initial.bin`, or a merged serial-flash image.
 
 The ESP32 writes the inactive OTA slot and reboots into it. Reconnect to its
-Wi-Fi network and confirm the new image within `60` seconds:
+Wi-Fi network and confirm the new image within `180` seconds:
 
 ```sh
 curl http://192.168.4.1/flash/status
@@ -370,12 +376,25 @@ curl -X POST http://192.168.4.1/flash/confirm
 If confirmation does not arrive, the ESP32 reboots and ESP-IDF's bootloader
 rolls back to the previous working image.
 
+The confirmation timer starts first thing in `app_main`, before NVS, Wi-Fi and
+GNSS init, so an image that hangs in any of them still rolls back. While an
+image is unconfirmed, the task watchdog resets the chip instead of only
+printing a warning, which also covers an image that hangs a core and with it
+the timer. A crash or reset of an unconfirmed image is a rollback too: the
+bootloader marks it aborted on the next boot. Confirmation restores the normal
+warn-only watchdog.
+
+An OTA update only ever writes the inactive `ota_0`/`ota_1` slot and the OTA
+selection data. The bootloader, the partition table and the `factory` image are
+never touched, so `factory` always boots if both OTA slots are lost. Keep the
+`factory` image a known-good build for the network the device is deployed on.
+
 ### Slot sequence and automatic rollback
 
 The device always keeps the previously confirmed image available while testing
 the new image. It does not always roll back specifically to `ota_0`:
 
-| Situation | New image boots from | If not confirmed within 60 seconds |
+| Situation | New image boots from | If not confirmed within 180 seconds |
 | --- | --- | --- |
 | First OTA update after the USB factory flash | `ota_0` | Reboot and return to `factory` |
 | Next update after confirming `ota_0` | `ota_1` | Reboot and return to `ota_0` |
@@ -507,7 +526,7 @@ The full test needs:
 
 ```text
 USB UART: /dev/ttyUSB0-99 or /dev/ttyACM0-99
-SoftAP:   esp32-stream / esp32stream by default
+SoftAP:   esp32_wifi / esp32stream by default
 HTTP:     http://192.168.4.1/flash
 ```
 
@@ -576,7 +595,7 @@ real GNSS: warning (no GNSS data available)
 ```
 
 By default the full target stops the host `wpa_supplicant`/DHCP stack for
-`wlan0`, starts a temporary `wpa_supplicant` for `esp32-stream`, obtains DHCP,
+`wlan0`, starts a temporary `wpa_supplicant` for `esp32_wifi`, obtains DHCP,
 and then verifies `http://192.168.4.1/flash/status`. That requires root or
 passwordless `sudo`; if the host is already connected manually, run the Python
 runner with `--no-manage-wifi`.
@@ -587,7 +606,7 @@ credentials when needed:
 
 ```sh
 make test-hardware PORT=/dev/ttyUSB1 TEST_BASE_URL=http://192.168.4.1
-make test-hardware TEST_WIFI_IFACE=wlan0 TEST_WIFI_SSID=esp32-stream TEST_WIFI_PASSWORD=esp32stream
+make test-hardware TEST_WIFI_IFACE=wlan0 TEST_WIFI_SSID=esp32_wifi TEST_WIFI_PASSWORD=esp32stream
 ```
 
 The same runner is exposed through generated Ninja targets:
@@ -608,10 +627,15 @@ ESP_TEST_PORT=/dev/ttyUSB1 ESP_TEST_BASE_URL=http://192.168.4.1 ninja -C build h
 The firmware prints deterministic UART markers:
 
 ```text
-version:<git-describe>+<esp-idf-elf-sha-prefix>-factory-test
-version:<git-describe>+<esp-idf-elf-sha-prefix>-main
+version:<a.b.c>+<esp-idf-elf-sha-prefix>-factory-test
+version:<a.b.c>+<esp-idf-elf-sha-prefix>-main
 ALL_TASKS_STARTED
 ```
+
+`PROJECT_VER` in the top-level `CMakeLists.txt` sets the three-part firmware
+version in both the ESP-IDF image descriptor and `/flash/status`. Increase it
+when shipping a newer image; the ELF SHA distinguishes different builds of the
+same version after installation.
 
 The firmware identity uses ESP-IDF's configured embedded ELF SHA prefix, so the
 test does not need a preliminary hash build. The OTA upload still uses the final
@@ -665,18 +689,22 @@ ESP-IDF v6.0.1 also generates a target named `monitor`, but its CMake wrapper
 returns immediately in this local setup instead of keeping the terminal
 attached. Exit `serial-monitor` with `Ctrl+]`.
 
-The Kconfig default Wi-Fi credentials are:
+The firmware has two Wi-Fi networks, one per build profile:
 
-```text
-SSID:     esp32-stream
-Password: esp32stream
-```
+| Profile | SSID | Password | Build |
+| --- | --- | --- | --- |
+| bench (default) | `esp32_wifi` | `esp32stream` | `make build` |
+| field | `AgroLine-GNSS` | `agroline123` | `make build PROFILE=field` |
 
-An ignored local `sdkconfig` can override those values. This workspace currently
-uses `esp32-stream` / `esp32stream`, which is why CMake may report a
-default-value mismatch during configuration. The credentials, station count,
-HTTP client count, and GNSS timer window can be changed under
-`ESP32 stream configuration` in `menuconfig`.
+The field profile applies `sdkconfig.field` on top of `sdkconfig.defaults` and
+builds in `build-field/` with its own `sdkconfig`, so it never changes the bench
+configuration. Every `make` target takes `PROFILE=field`, for example
+`make flash PROFILE=field`. The AgroLine tablet app knows both networks and
+rejoins them by itself after an OTA restart.
+
+An ignored local `sdkconfig` can override the bench values. The credentials,
+station count, HTTP client count, and GNSS selection options can be changed
+under `ESP32 stream configuration` and `GNSS library` in `menuconfig`.
 
 After connecting to the AP:
 

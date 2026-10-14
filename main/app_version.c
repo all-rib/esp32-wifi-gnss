@@ -6,8 +6,8 @@
 
 #define APP_VERSION_HASH_HEX_LEN 12
 
-#ifndef APP_VERSION_GIT_TAG
-#define APP_VERSION_GIT_TAG "unknown"
+#ifndef APP_VERSION_CORE
+#define APP_VERSION_CORE "unknown"
 #endif
 
 #ifndef APP_VERSION_FLAVOR
@@ -27,7 +27,7 @@ const char *app_version_string(void)
 		snprintf(version,
 			 sizeof(version),
 			 "%s+%s-%s",
-			 APP_VERSION_GIT_TAG,
+			 APP_VERSION_CORE,
 			 app_sha,
 			 APP_VERSION_FLAVOR);
 	}

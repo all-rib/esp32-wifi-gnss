@@ -25,18 +25,10 @@ endif()
 
 set(STREAM_APP_VERSION_FLAVOR "main" CACHE STRING "Firmware identity suffix printed in boot/status logs")
 
-execute_process(
-    COMMAND git describe --tags --always --dirty
-    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
-    OUTPUT_VARIABLE STREAM_APP_VERSION_GIT_TAG
-    OUTPUT_STRIP_TRAILING_WHITESPACE
-    ERROR_QUIET)
-
-if(NOT STREAM_APP_VERSION_GIT_TAG)
-    set(STREAM_APP_VERSION_GIT_TAG "unknown")
-endif()
-
+# The a.b.c version is PROJECT_VER in the top-level CMakeLists.txt. The tablet
+# app compares it with the version of the image it carries, so raise it for
+# every release.
 target_compile_definitions(${COMPONENT_LIB}
     PRIVATE
-        APP_VERSION_GIT_TAG="${STREAM_APP_VERSION_GIT_TAG}"
+        APP_VERSION_CORE="${PROJECT_VER}"
         APP_VERSION_FLAVOR="${STREAM_APP_VERSION_FLAVOR}")

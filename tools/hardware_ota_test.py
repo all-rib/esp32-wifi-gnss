@@ -41,7 +41,7 @@ NORMAL_BOOT_MARKER = "ALL_TASKS_STARTED"
 DEFAULT_BASE_URL = "http://192.168.4.1"
 DEFAULT_SERIAL_BAUD = 115200
 DEFAULT_WIFI_IFACE = "wlan0"
-DEFAULT_WIFI_SSID = "esp32-stream"
+DEFAULT_WIFI_SSID = "esp32_wifi"
 DEFAULT_WIFI_PASSWORD = "esp32stream"
 VERSION_HASH_RE = r"[0-9a-f]{8,64}"
 GNSS_DEVICE_RE = re.compile(r"UART2 locked at (\d+) baud")
@@ -170,11 +170,11 @@ class FirmwareVariant:
     build_dir: Path
     bin_path: Path
     sha256: str
-    git_tag: str
+    version_core: str
 
     def version_regex(self, prefix: str) -> re.Pattern[str]:
         return re.compile(
-            rf"{re.escape(prefix)}{re.escape(self.git_tag)}\+"
+            rf"{re.escape(prefix)}{re.escape(self.version_core)}\+"
             rf"{VERSION_HASH_RE}-{re.escape(self.flavor)}"
         )
 
@@ -276,10 +276,15 @@ def file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def git_describe(root: Path) -> str:
-    result = capture(["git", "describe", "--tags", "--always", "--dirty"], cwd=root)
-    value = result.stdout.strip()
-    return value if result.returncode == 0 and value else "unknown"
+def image_version_core(path: Path) -> str:
+    with path.open("rb") as image:
+        header = image.read(80)
+    if len(header) < 80 or header[32:36] != bytes.fromhex("3254cdab"):
+        raise TestFailure("Build", f"image has no ESP-IDF app descriptor: {path}")
+    version = header[48:80].split(b"\0", 1)[0].decode("ascii")
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+        raise TestFailure("Build", f"image has no a.b.c firmware version: {path}")
+    return version
 
 
 def configure_variant(root: Path, build_dir: Path, flavor: str, log_dir: Path) -> None:
@@ -325,7 +330,7 @@ def build_variant(root: Path, build_root: Path, flavor: str, log_dir: Path) -> F
         build_dir=build_dir,
         bin_path=bin_path,
         sha256=file_sha256(bin_path),
-        git_tag=git_describe(root),
+        version_core=image_version_core(bin_path),
     )
 
 
@@ -1577,7 +1582,7 @@ def write_session_info(
         f"host:            {socket.gethostname()} ({platform.platform()})",
         f"mode:            {mode}",
         f"project root:    {root}",
-        f"git version:     {factory.git_tag}",
+        f"firmware version: {factory.version_core}",
         f"serial port:     {args.port or 'auto-discover'}",
         f"serial baud:     {args.baud}",
         f"device address:  {args.base_url}",
@@ -1648,7 +1653,7 @@ def write_batch_summary(
         f"Batch complete — {len(results)} run(s)   {n_pass} passed   {n_fail} failed",
         f"started:  {fmt_timestamp(session_start)}   finished: {fmt_timestamp(time.time())}"
         f"   elapsed: {fmt_duration(time.time() - session_start)}",
-        f"firmware: {factory.git_tag}   factory: {factory.flavor} (sha256 {factory.sha256[:12]}…)"
+        f"firmware: {factory.version_core}   factory: {factory.flavor} (sha256 {factory.sha256[:12]}…)"
         f"   ota: {ota.flavor} (sha256 {ota.sha256[:12]}…)",
         f"address:  {base_url}",
         sep,

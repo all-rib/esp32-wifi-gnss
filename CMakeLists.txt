@@ -4,6 +4,9 @@ cmake_minimum_required(VERSION 3.22)
 
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 idf_build_set_property(MINIMAL_BUILD ON)
+# Firmware version a.b.c, reported in GET /flash/status and /info. The tablet
+# app offers an update only when the image it carries has a higher version.
+set(PROJECT_VER "1.3.2")
 project(esp32_wifi_stream)
 
 #

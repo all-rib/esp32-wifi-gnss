@@ -104,6 +104,13 @@ void app_main(void)
 	 */
 	ESP_ERROR_CHECK(log_stream_stack_init());
 
+	/*
+	 * Right after the log hook, before NVS, Wi-Fi and GNSS: a newly booted OTA
+	 * image starts its rollback timer here, so an image that hangs in any later
+	 * init still reboots back into the previous one.
+	 */
+	ESP_ERROR_CHECK(ota_update_stack_init());
+
 	init_nvs();
 
 	/*
@@ -116,7 +123,6 @@ void app_main(void)
 
 	ESP_ERROR_CHECK(wifi_ap_stack_init());
 	ESP_ERROR_CHECK(gnss_stack_init());
-	ESP_ERROR_CHECK(ota_update_stack_init());
 	ESP_ERROR_CHECK(http_stream_stack_init());
 
 	/*
