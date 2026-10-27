@@ -457,6 +457,7 @@ static bool nmea_parse_hdop_milli(const uint8_t *sentence, int len, int *hdop_mi
 
 	/*
 	 * HDOP is GGA field 8. Fix quality is checked by the pairing function.
+	 * Returns false only for a sentence that is not a GGA.
 	 */
 	if (len < NMEA_PREFIX_LEN ||
 	    sentence[0] != '$' ||
@@ -464,11 +465,19 @@ static bool nmea_parse_hdop_milli(const uint8_t *sentence, int len, int *hdop_mi
 		return false;
 	}
 
-	if (!nmea_get_field_range(sentence, len, 8, &field, &field_len)) {
-		return false;
+	/*
+	 * Some receivers leave HDOP empty while they have no fix. Such a GGA must
+	 * still pair with its RMC: dropping it would make /stream silent for as
+	 * long as the fix is lost, and the tablet would read the silence as a lost
+	 * antenna. Use the value u-blox reports without a fix, so any real fix in
+	 * the same group still wins.
+	 */
+	if (!nmea_get_field_range(sentence, len, 8, &field, &field_len) ||
+	    !nmea_parse_decimal_milli(field, field_len, hdop_milli)) {
+		*hdop_milli = 99990;
 	}
 
-	return nmea_parse_decimal_milli(field, field_len, hdop_milli);
+	return true;
 }
 
 static void gnss_candidate_send(const gnss_candidate_t *candidate)

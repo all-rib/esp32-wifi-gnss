@@ -101,6 +101,12 @@ int main(void) {
     /* No-fix pairs are forwarded (antenna stays visible) but never counted;
      * only the real fix above the HDOP limit (3.0 > 2.5) is dropped. */
     assert(candidates==105 && s_fix_total==100);
+    /* An empty HDOP field reads as 99.99: a no-fix pair is still forwarded,
+     * a fix without HDOP falls above the HDOP limit like any poor fix. */
+    pair(&parser,"0","","V");
+    assert(candidates==106 && s_fix_total==100);
+    pair(&parser,"1","","A");
+    assert(candidates==106 && s_fix_total==100);
     for (int sec=0; sec<10; sec++) fix_rate_timer_callback(NULL);
     assert(gnss_fix_hz_tenths()==0);
     size_t count; const gnss_m10_setting_t *settings = gnss_m10_settings(&count);
