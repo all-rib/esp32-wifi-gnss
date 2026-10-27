@@ -9,6 +9,10 @@
  * copies each publication to a snapshot and wakes every stream worker. Giving
  * each client the publication queue directly would be incorrect: one client
  * would remove bytes before another client could see them.
+ *
+ * A stream worker sends a snapshot only after the tablet has acknowledged the
+ * previous one (see stream_pacing.h), so a weak link never accumulates stale
+ * positions in the TCP send buffer.
  */
 
 #include <stdbool.h>
@@ -24,6 +28,10 @@
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "lwip/api.h"
+#include "lwip/priv/sockets_priv.h"
+#include "lwip/priv/tcpip_priv.h"
+#include "lwip/tcp.h"
 
 #include "app_version.h"
 #include "generic_task.h"
@@ -32,6 +40,7 @@
 #include "http_util.h"
 #include "log_stream.h"
 #include "ota_update.h"
+#include "stream_pacing.h"
 
 #define HTTP_REQUEST_QUEUE_LENGTH CONFIG_STREAM_MAX_HTTP_CLIENTS
 #define HTTP_WRITE_REQUEST_QUEUE_LENGTH 1
@@ -42,6 +51,10 @@
 #define HTTP_WORKER_TASK_PRIORITY (tskIDLE_PRIORITY + 4)
 #define HTTP_WRITE_WORKER_TASK_PRIORITY (tskIDLE_PRIORITY + 4)
 #define HTTP_DISCONNECT_CHECK_MS 1000
+/* How often a worker rechecks a socket whose last publication is not acknowledged yet. */
+#define HTTP_STREAM_PACING_POLL_MS 20
+/* Same as the tablet's own silence timeout: past this, the link is not worth keeping. */
+#define HTTP_STREAM_STALL_CLOSE_MS 4000
 #define HTTP_WRITE_BUFFER_SIZE 512
 
 typedef struct {
@@ -75,11 +88,68 @@ static bool latest_publication_copy_if_new(gnss_publication_t *publication,
 	return copied;
 }
 
+typedef struct {
+	struct tcpip_api_call_data call;
+	int fd;
+	bool known;
+	size_t unacked;
+} stream_unacked_query_t;
+
+/*
+ * Runs in the TCP/IP thread, which owns every TCP control block. The stream
+ * worker holds the async request for the whole response, so the HTTP server
+ * cannot close this socket while it is read here.
+ */
+static err_t stream_unacked_read(struct tcpip_api_call_data *call)
+{
+	stream_unacked_query_t *query = (stream_unacked_query_t *)call;
+	struct lwip_sock *sock = lwip_socket_dbg_get_socket(query->fd);
+
+	query->known = false;
+	if (sock != NULL && sock->conn != NULL &&
+	    NETCONNTYPE_GROUP(netconn_type(sock->conn)) == NETCONN_TCP &&
+	    sock->conn->pcb.tcp != NULL) {
+		query->unacked = TCP_SND_BUF - tcp_sndbuf(sock->conn->pcb.tcp);
+		query->known = true;
+	}
+
+	return ERR_OK;
+}
+
+/*
+ * Bytes written to this socket that the tablet has not acknowledged yet
+ * (unsent plus in flight). lwIP has no socket option for it. Returns 0 when
+ * the socket is no longer a TCP connection: the next send then fails and ends
+ * the stream the usual way.
+ */
+static size_t stream_unacked_bytes(int fd)
+{
+	stream_unacked_query_t query = { .fd = fd };
+
+	if (tcpip_api_call(stream_unacked_read, &query.call) != ERR_OK || !query.known) {
+		return 0;
+	}
+
+	return query.unacked;
+}
+
 static esp_err_t stream_response_send(httpd_req_t *req, uint8_t worker_index, const char *content_type)
 {
 	uint32_t last_sequence = 0;
+	stream_pacing_t pacing = { 0 };
+	const int fd = httpd_req_to_sockfd(req);
 
 	ESP_LOGI(TAG, "stream client connected on worker %u", worker_index);
+
+	/*
+	 * A chunk is written in three pieces (size line, data, CRLF). With Nagle
+	 * on, the data would wait for the tablet to acknowledge the size line,
+	 * which can take its whole delayed-ACK time.
+	 */
+	const int nodelay = 1;
+	if (setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay)) != 0) {
+		ESP_LOGW(TAG, "stream worker %u: TCP_NODELAY failed: errno %d", worker_index, errno);
+	}
 
 	httpd_resp_set_type(req, content_type);
 	httpd_resp_set_hdr(req, "Cache-Control", "no-store");
@@ -94,6 +164,28 @@ static esp_err_t stream_response_send(httpd_req_t *req, uint8_t worker_index, co
 		gnss_publication_t publication;
 
 		if (latest_publication_copy_if_new(&publication, last_sequence)) {
+			const stream_pacing_action_t action =
+				stream_pacing_decide(&pacing,
+						     stream_unacked_bytes(fd),
+						     xTaskGetTickCount(),
+						     pdMS_TO_TICKS(HTTP_STREAM_STALL_CLOSE_MS));
+
+			if (action == STREAM_PACING_CLOSE) {
+				ESP_LOGW(TAG, "stream worker %u: nothing acknowledged for %d ms, closing",
+					 worker_index, HTTP_STREAM_STALL_CLOSE_MS);
+				return ESP_ERR_TIMEOUT;
+			}
+
+			if (action == STREAM_PACING_WAIT) {
+				/*
+				 * last_sequence is left alone: the next pass sends whatever
+				 * is newest by then, so positions never queue up behind an
+				 * unacknowledged one.
+				 */
+				ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(HTTP_STREAM_PACING_POLL_MS));
+				continue;
+			}
+
 			/*
 			 * Do not hold s_latest_mutex during socket writes. A slow client
 			 * must not block publication to the other stream worker.
@@ -603,8 +695,13 @@ static void http_stream_worker_task(void *arg)
 		}
 
 		generic_led_client_connected();
-		stream_response_send(async_req.req, worker_index, async_req.content_type);
+		const esp_err_t result = stream_response_send(async_req.req,
+							      worker_index,
+							      async_req.content_type);
 		generic_led_client_disconnected();
+
+		httpd_handle_t server = async_req.req->handle;
+		const int fd = httpd_req_to_sockfd(async_req.req);
 
 		/*
 		 * Async completion returns socket ownership to the HTTP server after a
@@ -612,6 +709,15 @@ static void http_stream_worker_task(void *arg)
 		 */
 		if (httpd_req_async_handler_complete(async_req.req) != ESP_OK) {
 			ESP_LOGW(TAG, "worker %u failed to complete async request", worker_index);
+		}
+
+		/*
+		 * A stalled tablet is still connected and the server would keep its
+		 * socket open waiting for another request. Close it so the tablet sees
+		 * the stream end and reconnects.
+		 */
+		if (result == ESP_ERR_TIMEOUT) {
+			httpd_sess_trigger_close(server, fd);
 		}
 	}
 }
