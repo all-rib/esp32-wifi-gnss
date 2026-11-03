@@ -181,8 +181,8 @@ The tablet app knows both (plus the old bench name `esp32-stream`) in
 
 ### Versioning
 
-`PROJECT_VER` (`a.b.c`) in the top-level `CMakeLists.txt`, currently `1.3.2`.
-The device reports `1.3.2+dc42507f5-main`: version, first 9 hex of the ELF
+`PROJECT_VER` (`a.b.c`) in the top-level `CMakeLists.txt`, currently `1.3.3`.
+The device reports `1.3.3+dc42507f5-main`: version, first 9 hex of the ELF
 SHA-256 (identifies the exact build), flavor. **Raise it for every release**:
 the app offers an update only when its bundled image has a higher `a.b.c`.
 
