@@ -28,6 +28,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from dataclasses import dataclass
@@ -40,9 +41,7 @@ PROJECT_BIN = "esp32_wifi_stream.bin"
 NORMAL_BOOT_MARKER = "ALL_TASKS_STARTED"
 DEFAULT_BASE_URL = "http://192.168.4.1"
 DEFAULT_SERIAL_BAUD = 115200
-DEFAULT_WIFI_IFACE = "wlan0"
-DEFAULT_WIFI_SSID = "esp32_wifi"
-DEFAULT_WIFI_PASSWORD = "esp32stream"
+WPA_CONFIG_NAME = "wifi-test-wpa.conf"
 VERSION_HASH_RE = r"[0-9a-f]{8,64}"
 GNSS_DEVICE_RE = re.compile(r"UART2 locked at (\d+) baud")
 GNSS_LOOPBACK_YES_RE = re.compile(r"UART2 loopback: yes baud=(\d+)")
@@ -287,6 +286,24 @@ def image_version_core(path: Path) -> str:
     return version
 
 
+def configured_wifi(root: Path) -> tuple[str, str]:
+    """SSID and password the firmware under test is built with.
+
+    The builds read the project sdkconfig, or only sdkconfig.defaults before
+    the first configure; each repository sets its own network there, so this
+    script names no network itself.
+    """
+    values: dict[str, str] = {}
+    for name in ("sdkconfig.defaults", "sdkconfig"):
+        try:
+            text = (root / name).read_text()
+        except OSError:
+            continue
+        for key, value in re.findall(r'^CONFIG_STREAM_WIFI_(SSID|PASSWORD)="(.*)"$', text, re.MULTILINE):
+            values[key] = value.replace('\\"', '"').replace("\\\\", "\\")
+    return values.get("SSID", ""), values.get("PASSWORD", "")
+
+
 def configure_variant(root: Path, build_dir: Path, flavor: str, log_dir: Path) -> None:
     build_dir.parent.mkdir(parents=True, exist_ok=True)
     run_logged(
@@ -420,7 +437,7 @@ class SerialCapture:
         self.log_path = log_path
         self.serial = None
 
-    def __enter__(self) -> "SerialCapture":
+    def open(self) -> "SerialCapture":
         serial = import_serial_module()
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
         try:
@@ -435,9 +452,16 @@ class SerialCapture:
             raise TestFailure("Serial-available", f"could not open {self.port}: {exc}", self.log_path) from exc
         return self
 
-    def __exit__(self, exc_type, exc, tb) -> None:
+    def close(self) -> None:
         if self.serial is not None:
             self.serial.close()
+            self.serial = None
+
+    def __enter__(self) -> "SerialCapture":
+        return self.open()
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
 
     def discard_input(self) -> None:
         assert self.serial is not None
@@ -649,24 +673,45 @@ def wait_for_status(
 def upload_ota(base_url: str, firmware: FirmwareVariant, timeout: float, log_dir: Path) -> None:
     log_path = log_dir / "ota-upload.log"
     payload = firmware.bin_path.read_bytes()
-    try:
-        status, body = http_request(
-            base_url,
-            "/flash",
-            method="POST",
-            data=payload,
-            headers={
-                "Content-Type": "application/octet-stream",
-                "X-Firmware-SHA256": firmware.sha256,
-            },
-            timeout=timeout,
-        )
-    except OSError as exc:
-        append_log(log_path, f"POST /flash socket failure: {exc}\n")
-        raise TestFailure("OTA flash", f"upload request failed: {exc}", log_path) from exc
+    attempts = 3
 
-    append_log(log_path, f"HTTP {status} POST /flash\n{body}\n")
-    if status != 200:
+    def wait_for_recovery(cause: str) -> None:
+        # A SoftAP beacon loss drops the link for a few seconds while
+        # wpa_supplicant re-associates; wait until the device answers again
+        # before resending the whole image.
+        try:
+            wait_for_http_available(base_url, 30.0, log_dir)
+        except TestFailure as wait_exc:
+            raise TestFailure("OTA flash", f"device did not recover after {cause}: {wait_exc}", log_path) from wait_exc
+
+    for attempt in range(1, attempts + 1):
+        try:
+            status, body = http_request(
+                base_url,
+                "/flash",
+                method="POST",
+                data=payload,
+                headers={
+                    "Content-Type": "application/octet-stream",
+                    "X-Firmware-SHA256": firmware.sha256,
+                },
+                timeout=timeout,
+            )
+        except OSError as exc:
+            append_log(log_path, f"POST /flash socket failure (attempt {attempt}/{attempts}): {exc}\n")
+            if attempt == attempts:
+                raise TestFailure("OTA flash", f"upload request failed after {attempts} attempts: {exc}", log_path) from exc
+            wait_for_recovery(f"upload socket failure ({exc})")
+            continue
+
+        append_log(log_path, f"HTTP {status} POST /flash (attempt {attempt}/{attempts})\n{body}\n")
+        if status == 200:
+            return
+        if status == 409 and attempt < attempts:
+            # An upload broken mid-transfer can occupy the OTA worker until it
+            # notices the dead socket; give it a moment and try again.
+            wait_for_recovery(f"HTTP {status}")
+            continue
         raise TestFailure("OTA flash", f"OTA upload failed with HTTP {status}: {body.strip()}", log_path)
 
 
@@ -734,41 +779,115 @@ def write_wpa_config(path: Path, ssid: str, password: str, ctrl_dir: Path) -> No
     path.chmod(0o600)
 
 
+def _proc_cmdlines() -> "Iterable[tuple[int, str]]":
+    for proc in Path("/proc").iterdir():
+        if not proc.name.isdigit():
+            continue
+        try:
+            raw = (proc / "cmdline").read_bytes()
+        except OSError:
+            continue
+        yield int(proc.name), raw.replace(b"\0", b" ").decode("utf-8", "replace").strip()
+
+
 def _kill_stale_wpa(wpa_pid: Path, log_path: Path, root: Path) -> None:
-    """Kill a wpa_supplicant process we started previously, if the PID file exists."""
-    if not wpa_pid.exists():
-        return
-    try:
-        pid = int(wpa_pid.read_text().strip())
+    """Kill wpa_supplicant processes this harness started previously.
+
+    They are identified by our PID file or by our unique config file name in
+    their command line (a crashed run can leave one behind without a PID file).
+    Never touches the system supplicant.
+    """
+    pids: set[int] = set()
+    if wpa_pid.exists():
+        try:
+            pids.add(int(wpa_pid.read_text().strip()))
+        except (ValueError, OSError):
+            pass
+    for pid, cmdline in _proc_cmdlines():
+        if "wpa_supplicant" in cmdline and WPA_CONFIG_NAME in cmdline:
+            pids.add(pid)
+    for pid in sorted(pids):
         run_logged(root_command(["kill", str(pid)]), cwd=root, log_path=log_path, step="Network available", check=False)
+    if pids:
         time.sleep(0.3)
-    except (ValueError, OSError):
-        pass
     try:
         wpa_pid.unlink(missing_ok=True)
     except OSError:
         pass
 
 
+def require_safe_interface(iface: str, esp_host: str, root: Path, log_dir: Path) -> None:
+    """Refuse to manage an interface the host's own network stack depends on."""
+    log_path = log_dir / "network.log"
+    sys_net = Path("/sys/class/net")
+    if not (sys_net / iface).exists():
+        wireless = sorted(entry.parent.name for entry in sys_net.glob("*/wireless"))
+        raise TestFailure(
+            "Network available",
+            f"Wi-Fi interface does not exist: {iface} (wireless interfaces: {', '.join(wireless) or '<none>'})",
+        )
+    if not (sys_net / iface / "wireless").exists():
+        raise TestFailure("Network available", f"{iface} is not a Wi-Fi interface")
+
+    default_routes = capture(["ip", "route", "show", "default"], cwd=root).stdout or ""
+    append_log(log_path, f"\n$ ip route show default\n{default_routes}")
+    if re.search(rf"\bdev {re.escape(iface)}\b", default_routes):
+        raise TestFailure(
+            "Network available",
+            f"refusing to manage {iface}: it holds the default route (this host's main network); use a dedicated test interface",
+        )
+    if esp_host in re.findall(r"\bvia (\S+)", default_routes):
+        raise TestFailure(
+            "Network available",
+            f"refusing to route {esp_host} through {iface}: it is this host's default gateway; check --base-url",
+        )
+    iface_flag = re.compile(rf"-i\s*{re.escape(iface)}(\s|$)")
+    for _, cmdline in _proc_cmdlines():
+        if "wpa_supplicant" in cmdline and WPA_CONFIG_NAME not in cmdline and iface_flag.search(cmdline):
+            raise TestFailure(
+                "Network available",
+                f"refusing to manage {iface}: another wpa_supplicant is attached to it ({cmdline})",
+            )
+
+
+def derive_client_ip(esp_host: str) -> str:
+    octets = esp_host.split(".")
+    octets[-1] = "254" if octets[-1] != "254" else "253"
+    return ".".join(octets)
+
+
+def wait_for_carrier(iface: str, timeout: float, log_path: Path) -> None:
+    carrier = Path("/sys/class/net") / iface / "carrier"
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            if carrier.read_text().strip() == "1":
+                return
+        except OSError:
+            pass  # reads as EINVAL while the interface is down
+        time.sleep(0.5)
+    raise TestFailure(
+        "Network available",
+        f"{iface} did not associate with the AP within {timeout:.0f}s",
+        log_path,
+    )
+
+
 def disconnect_wifi(
     iface: str,
     wpa_pid: Path,
-    dhcp_command: str,
     esp_host: str,
     log_dir: Path,
     root: Path,
 ) -> None:
     log_path = log_dir / "network-teardown.log"
     _kill_stale_wpa(wpa_pid, log_path, root)
-    if dhcp_command == "dhcpcd":
-        run_logged(root_command(["dhcpcd", "-x", iface]), cwd=root, log_path=log_path, step="Network teardown", check=False)
-    else:
-        run_logged(root_command(["dhclient", "-r", iface]), cwd=root, log_path=log_path, step="Network teardown", check=False)
-    if re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", esp_host):
-        run_logged(
-            root_command(["ip", "route", "del", f"{esp_host}/32", "dev", iface]),
-            cwd=root, log_path=log_path, step="Network teardown", check=False,
-        )
+    run_logged(
+        root_command(["ip", "route", "del", f"{esp_host}/32", "dev", iface]),
+        cwd=root, log_path=log_path, step="Network teardown", check=False,
+    )
+    run_logged(root_command(["ip", "addr", "flush", "dev", iface]), cwd=root, log_path=log_path, step="Network teardown", check=False)
+    run_logged(root_command(["ip", "link", "set", iface, "down"]), cwd=root, log_path=log_path, step="Network teardown", check=False)
 
 
 def connect_wifi(
@@ -781,27 +900,40 @@ def connect_wifi(
     timeout: float,
 ) -> "Callable[[], None]":
     log_path = log_dir / "network.log"
+    if not iface:
+        raise TestFailure(
+            "Network available",
+            "no Wi-Fi interface specified; set TEST_WIFI_IFACE/--wifi-interface (e.g. wlan1), or preconnect and use --no-manage-wifi",
+        )
     for required in ("ip", "wpa_supplicant"):
         if shutil.which(required) is None:
             raise TestFailure("Network available", f"required network command is missing: {required}", log_path)
 
-    dhcp_command = "dhcpcd" if shutil.which("dhcpcd") else "dhclient" if shutil.which("dhclient") else None
-    if dhcp_command is None:
-        raise TestFailure("Network available", "required DHCP command is missing: dhcpcd or dhclient", log_path)
+    host, _, _ = parse_base_url(base_url)
+    if not re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", host):
+        raise TestFailure("Network available", f"static addressing requires an IPv4 base URL host, got: {host}")
 
+    require_safe_interface(iface, host, root, log_dir)
     require_root_access(root, log_dir)
 
-    wpa_config = log_dir / "wifi-test-wpa.conf"
+    wpa_config = log_dir / WPA_CONFIG_NAME
     wpa_pid = log_dir / "wifi-test-wpa.pid"
-    wpa_ctrl = log_dir / "wpa-ctrl"
+    # Not under log_dir: the ctrl socket path must stay below the 108-byte
+    # sockaddr_un limit, and log_dir can be arbitrarily deep.
+    wpa_ctrl = Path(tempfile.gettempdir()) / "esp-test-wpa-ctrl"
     wpa_log = log_dir / "wifi-test-wpa.log"
     write_wpa_config(wpa_config, ssid, password, wpa_ctrl)
 
-    # Kill only a stale copy of wpa_supplicant that *we* started previously
-    # (identified by our own PID file). Never touch the system daemon.
     _kill_stale_wpa(wpa_pid, log_path, root)
 
     run_logged(root_command(["ip", "link", "set", iface, "up"]), cwd=root, log_path=log_path, step="Network available")
+    if shutil.which("iw"):
+        # A power-saving client sleeps through SoftAP beacons and gets dropped
+        # mid-transfer (CTRL-EVENT-BEACON-LOSS); keep the test radio awake.
+        run_logged(
+            root_command(["iw", "dev", iface, "set", "power_save", "off"]),
+            cwd=root, log_path=log_path, step="Network available", check=False,
+        )
     run_logged(root_command(["ip", "addr", "flush", "dev", iface]), cwd=root, log_path=log_path, step="Network available", check=False)
     run_logged(
         root_command([
@@ -818,41 +950,28 @@ def connect_wifi(
         step="Network available",
     )
 
-    if dhcp_command == "dhcpcd":
-        # -G: don't install a default gateway that would override the home router
-        # --nohook resolv.conf: never touch /etc/resolv.conf
-        run_logged(
-            root_command(["dhcpcd", "-q", "-w", "-G", "--nohook", "resolv.conf", "--nohook", "ntp.conf", iface]),
-            cwd=root,
-            log_path=log_path,
-            step="Network available",
-            timeout=timeout,
-        )
-    else:
-        # RESOLV_CONF=/dev/null prevents the dhclient hook from writing /etc/resolv.conf
-        dhclient_env = os.environ.copy()
-        dhclient_env["RESOLV_CONF"] = "/dev/null"
-        run_logged(
-            root_command(["dhclient", "-v", iface]),
-            cwd=root,
-            log_path=log_path,
-            step="Network available",
-            timeout=timeout,
-            env=dhclient_env,
-        )
+    try:
+        wait_for_carrier(iface, timeout, wpa_log)
 
-    host, _, _ = parse_base_url(base_url)
-    if re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", host):
+        # Static address on the ESP's /24. No DHCP client runs at any point, so
+        # the host's own dhcpcd/resolv.conf/default route are never involved.
+        # .254 sits outside the SoftAP DHCP pool, which assigns from .2 upward.
+        client_ip = derive_client_ip(host)
+        run_logged(
+            root_command(["ip", "addr", "replace", f"{client_ip}/24", "dev", iface]),
+            cwd=root, log_path=log_path, step="Network available",
+        )
         # Host route ensures traffic to the ESP goes via this interface even when
         # the home network shares the same /24 (e.g. home router also at 192.168.x.1).
         run_logged(
             root_command(["ip", "route", "replace", f"{host}/32", "dev", iface]),
-            cwd=root,
-            log_path=log_path,
-            step="Network available",
+            cwd=root, log_path=log_path, step="Network available",
         )
+    except TestFailure:
+        disconnect_wifi(iface, wpa_pid, host, log_dir, root)
+        raise
 
-    return lambda: disconnect_wifi(iface, wpa_pid, dhcp_command, host, log_dir, root)
+    return lambda: disconnect_wifi(iface, wpa_pid, host, log_dir, root)
 
 
 def ensure_network(args: argparse.Namespace, root: Path, log_dir: Path) -> "Callable[[], None] | None":
@@ -1193,9 +1312,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--port", default=os.environ.get("ESP_TEST_PORT") or os.environ.get("PORT"))
     parser.add_argument("--baud", type=int, default=int(os.environ.get("ESP_TEST_BAUD", DEFAULT_SERIAL_BAUD)))
     parser.add_argument("--base-url", default=os.environ.get("ESP_TEST_BASE_URL", DEFAULT_BASE_URL))
-    parser.add_argument("--wifi-interface", default=os.environ.get("ESP_TEST_WIFI_IFACE", DEFAULT_WIFI_IFACE))
-    parser.add_argument("--wifi-ssid", default=os.environ.get("ESP_TEST_WIFI_SSID", DEFAULT_WIFI_SSID))
-    parser.add_argument("--wifi-password", default=os.environ.get("ESP_TEST_WIFI_PASSWORD", DEFAULT_WIFI_PASSWORD))
+    parser.add_argument(
+        "--wifi-interface",
+        default=os.environ.get("ESP_TEST_WIFI_IFACE") or None,
+        help="dedicated Wi-Fi interface for the test AP; required unless --skip-wifi/--no-manage-wifi (no default on purpose)",
+    )
+    built_ssid, built_password = configured_wifi(project_root())
+    parser.add_argument("--wifi-ssid", default=os.environ.get("ESP_TEST_WIFI_SSID") or built_ssid)
+    parser.add_argument("--wifi-password", default=os.environ.get("ESP_TEST_WIFI_PASSWORD") or built_password)
     parser.add_argument("--boot-timeout", type=float, default=float(os.environ.get("ESP_TEST_BOOT_TIMEOUT", 45)))
     parser.add_argument("--http-timeout", type=float, default=float(os.environ.get("ESP_TEST_HTTP_TIMEOUT", 120)))
     parser.add_argument("--upload-timeout", type=float, default=float(os.environ.get("ESP_TEST_UPLOAD_TIMEOUT", 180)))
@@ -1248,40 +1372,46 @@ def run_device_test(
     uart1_local_baud: int = 0
     gnss_local_kind: str = "none"
     gnss_local_baud: int = 0
+    serial_log: SerialCapture | None = None
     try:
-        with SerialCapture(port, args.baud, log_dir / "factory-boot.log") as serial_log:
-            serial_log.reset_to_app()
-            with reporter.working("First-boot", "UART log"):
-                factory_version, boot_transcript = serial_log.wait_for_boot(
-                    factory, args.boot_timeout, "First-boot"
-                )
-            mac_match = CHIP_MAC_RE.search(boot_transcript)
-            if mac_match:
-                result.mac = mac_match.group(1)
-            chip_match = CHIP_INFO_RE.search(boot_transcript)
-            if chip_match:
-                model, revision, cores, features = chip_match.groups()
-                result.chip = f"{model} rev v{revision}, {cores} core(s), {features or 'no listed features'}"
-            flash_match = CHIP_FLASH_RE.search(boot_transcript)
-            if flash_match:
-                result.flash = flash_match.group(1)
-            heap_match = CHIP_HEAP_RE.search(boot_transcript)
-            if heap_match:
-                result.min_heap = human_bytes(int(heap_match.group(1)))
-            tasks_match = TASKS_RE.search(boot_transcript)
-            if tasks_match:
-                result.tasks = tasks_match.group(1)
-            result.version = factory_version
-            reporter.success("First-boot", f"version:{factory_version}")
-            result.uart0_ok = True
-            reporter.success("UART0", "boot log received")
-            tasks_ok = True
+        # Opened once and held open until the end of the OTA flow: opening the
+        # serial port glitches DTR/RTS and resets the ESP32 (observed as a ROM
+        # reset loop on CP2102), which takes the SoftAP down mid-test. The
+        # reset_to_app() right after absorbs that reset and leaves the control
+        # lines in a known-good state for the rest of the run.
+        serial_log = SerialCapture(port, args.baud, log_dir / "serial-capture.log").open()
+        serial_log.reset_to_app()
+        with reporter.working("First-boot", "UART log"):
+            factory_version, boot_transcript = serial_log.wait_for_boot(
+                factory, args.boot_timeout, "First-boot"
+            )
+        mac_match = CHIP_MAC_RE.search(boot_transcript)
+        if mac_match:
+            result.mac = mac_match.group(1)
+        chip_match = CHIP_INFO_RE.search(boot_transcript)
+        if chip_match:
+            model, revision, cores, features = chip_match.groups()
+            result.chip = f"{model} rev v{revision}, {cores} core(s), {features or 'no listed features'}"
+        flash_match = CHIP_FLASH_RE.search(boot_transcript)
+        if flash_match:
+            result.flash = flash_match.group(1)
+        heap_match = CHIP_HEAP_RE.search(boot_transcript)
+        if heap_match:
+            result.min_heap = human_bytes(int(heap_match.group(1)))
+        tasks_match = TASKS_RE.search(boot_transcript)
+        if tasks_match:
+            result.tasks = tasks_match.group(1)
+        result.version = factory_version
+        reporter.success("First-boot", f"version:{factory_version}")
+        result.uart0_ok = True
+        reporter.success("UART0", "boot log received")
+        tasks_ok = True
 
-            if not args.skip_gnss:
-                probe_timeout = max(args.gnss_local_timeout, args.uart1_local_timeout)
-                with reporter.working("UART probe", "UART1 + UART2"):
-                    (gnss_local_kind, gnss_local_baud), (uart1_local_kind, uart1_local_baud) = \
-                        serial_log.wait_for_uart_locals(boot_transcript, probe_timeout)
+        if not args.skip_gnss:
+            probe_timeout = max(args.gnss_local_timeout, args.uart1_local_timeout)
+            with reporter.working("UART probe", "UART1 + UART2"):
+                (gnss_local_kind, gnss_local_baud), (uart1_local_kind, uart1_local_baud) = \
+                    serial_log.wait_for_uart_locals(boot_transcript, probe_timeout)
     except TestFailure as exc:
         reporter.failure(exc.step, str(exc), exc.log_path)
         record_failure(exc.step, str(exc))
@@ -1362,13 +1492,13 @@ def run_device_test(
                 reporter.skipped("OTA flash", "--skip-wifi" if args.skip_wifi else "WiFi failed")
             else:
                 try:
-                    with SerialCapture(port, args.baud, log_dir / "ota-boot.log") as serial_log:
-                        serial_log.discard_input()
-                        with reporter.working("OTA flash", "/flash"):
-                            upload_ota(args.base_url, ota, args.upload_timeout, log_dir)
-                        reporter.success("OTA flash")
-                        with reporter.working("Second-boot", "UART log"):
-                            ota_version, _ = serial_log.wait_for_boot(ota, args.boot_timeout, "Second-boot")
+                    assert serial_log is not None  # wifi_ok implies the port opened
+                    serial_log.discard_input()
+                    with reporter.working("OTA flash", "/flash"):
+                        upload_ota(args.base_url, ota, args.upload_timeout, log_dir)
+                    reporter.success("OTA flash")
+                    with reporter.working("Second-boot", "UART log"):
+                        ota_version, _ = serial_log.wait_for_boot(ota, args.boot_timeout, "Second-boot")
                     reporter.success("Second-boot", f"version:{ota_version}")
 
                     with reporter.working("Binary confirmation", "/flash/confirm"):
@@ -1416,6 +1546,10 @@ def run_device_test(
     finally:
         if wifi_teardown is not None:
             wifi_teardown()
+        # Close only after /flash/confirm: closing can glitch the reset lines
+        # too, and a reset before confirmation would roll the new image back.
+        if serial_log is not None:
+            serial_log.close()
 
     wifi_required = tasks_ok and not args.skip_wifi
     if args.skip_ota:
@@ -1586,7 +1720,7 @@ def write_session_info(
         f"serial port:     {args.port or 'auto-discover'}",
         f"serial baud:     {args.baud}",
         f"device address:  {args.base_url}",
-        f"wifi interface:  {args.wifi_interface}",
+        f"wifi interface:  {args.wifi_interface or '<not managed>'}",
         f"wifi ssid:       {args.wifi_ssid}",
         f"wifi password:   {args.wifi_password}",
         "",
@@ -1797,6 +1931,12 @@ def main() -> int:
 
     if "IDF_PATH" not in os.environ:
         raise TestFailure("Build", "IDF_PATH is not set; run through the Makefile target")
+
+    if not args.wifi_interface and not (args.build_only or args.skip_wifi or args.no_manage_wifi):
+        raise TestFailure(
+            "Network available",
+            "no Wi-Fi interface specified; set TEST_WIFI_IFACE/--wifi-interface (e.g. wlan1), or use --skip-wifi / --no-manage-wifi",
+        )
 
     # ── Build (no dependencies — always runs) ───────────────────────────────
     factory: FirmwareVariant | None = None

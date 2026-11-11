@@ -9,30 +9,16 @@ SHELL := /usr/bin/bash
 #   make monitor BAUD=115200
 IDF_ACTIVATE ?= $(HOME)/.espressif/tools/activate_idf_v6.0.1.sh
 
-# PROFILE=bench (default) builds the bench network, esp32_wifi, from the
-# project sdkconfig. PROFILE=field builds the field network, AgroLine-GNSS
-# (sdkconfig.field), in its own build directory with its own sdkconfig, so
-# the two never share configuration:
-#
-#   make build PROFILE=field
-PROFILE ?= bench
-ifeq ($(PROFILE),field)
-BUILD_DIR ?= build-field
-CMAKE_PROFILE_ARGS = -DSDKCONFIG="$(abspath $(BUILD_DIR))/sdkconfig" -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.field"
-TEST_WIFI_SSID ?= AgroLine-GNSS
-TEST_WIFI_PASSWORD ?= agroline123
-else ifeq ($(PROFILE),bench)
-CMAKE_PROFILE_ARGS =
-else
-$(error PROFILE must be bench or field)
-endif
-
 BUILD_DIR ?= build
 TEST_BUILD_ROOT ?= $(BUILD_DIR)/hardware-tests
 TEST_BASE_URL ?= http://192.168.4.1
-TEST_WIFI_SSID ?= esp32_wifi
-TEST_WIFI_PASSWORD ?= esp32stream
-TEST_WIFI_IFACE ?= wlan0
+# Empty: the hardware test joins the network the firmware is built with
+# (sdkconfig, else sdkconfig.defaults). Set them only to test another one.
+TEST_WIFI_SSID ?=
+TEST_WIFI_PASSWORD ?=
+# No default on purpose: Wi-Fi test targets refuse to run without an explicit
+# dedicated interface, e.g. make test-hardware TEST_WIFI_IFACE=wlan1
+TEST_WIFI_IFACE ?=
 TEST_PROGRESS ?= auto
 TEST_EXTRA_ARGS ?=
 PORT ?= /dev/ttyUSB0
@@ -79,18 +65,20 @@ help:
 		'make test-hardware-batch    Flash and test each ESP until Ctrl+C, then print summary' \
 		'make menuconfig             Open ESP-IDF configuration UI' \
 		'make size                   Print firmware size information' \
-		'make build PROFILE=field    Field network AgroLine-GNSS, built in build-field/' \
 		'' \
 		'Overrides:' \
 		'  make flash PORT=/dev/ttyUSB1' \
 		'  make monitor BAUD=115200' \
-		'  make test-hardware PORT=/dev/ttyUSB1 TEST_BASE_URL=http://192.168.4.1'
+		'  make test-hardware TEST_WIFI_IFACE=wlan1 PORT=/dev/ttyUSB1' \
+		'' \
+		'Wi-Fi test targets require TEST_WIFI_IFACE (a dedicated interface,' \
+		'never the one carrying the default route).'
 
 configure: $(BUILD_DIR)/build.ninja
 
 $(BUILD_DIR)/build.ninja: CMakeLists.txt main/CMakeLists.txt main/Kconfig.projbuild
 	source "$(IDF_ACTIVATE)"
-	cmake -S . -B "$(BUILD_DIR)" -G Ninja $(CMAKE_PROFILE_ARGS)
+	cmake -S . -B "$(BUILD_DIR)" -G Ninja
 
 build: configure
 	source "$(IDF_ACTIVATE)"

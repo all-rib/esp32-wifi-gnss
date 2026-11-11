@@ -1,20 +1,22 @@
-menu "ESP32 stream configuration"
+menu "Antenna configuration"
 
     config STREAM_WIFI_SSID
         string "Wi-Fi SSID"
-        default "esp32_wifi"
+        default "gnss-antenna"
         help
-            SSID advertised by the ESP32 access point. The default is the bench
-            network; field antennas use AgroLine-GNSS (make build PROFILE=field,
-            see sdkconfig.field). The tablet app knows both networks.
+            SSID advertised by the ESP32 access point. Each repository sets
+            its own network in sdkconfig.defaults; this default applies only
+            when that line is missing. The tablet app joins only networks it
+            knows.
 
     config STREAM_WIFI_PASSWORD
         string "Wi-Fi password"
-        default "esp32stream"
+        default "gnss-antenna"
         help
-            WPA2 password for the ESP32 access point. Leave empty for an open
-            access point. The tablet app needs the password of every network
-            it should rejoin by itself after an OTA restart.
+            WPA2 password for the ESP32 access point, set next to the SSID in
+            sdkconfig.defaults. Leave empty for an open access point. The
+            tablet app needs the password of every network it should rejoin
+            by itself after an OTA restart.
 
     config STREAM_WIFI_CHANNEL
         int "Wi-Fi channel"
@@ -93,7 +95,7 @@ menu "ESP32 stream configuration"
         default "/info"
         help
             GET route reporting the device MAC addresses and firmware version
-            as key=value lines. The AgroLine tablet app reads it to learn which
+            as key=value lines. The tablet app reads it to learn which
             physical antenna it is talking to.
 
     config STREAM_ROUTE_GNSS_CONFIG
@@ -111,7 +113,7 @@ menu "ESP32 stream configuration"
         help
             GET reads every u-blox key of the catalog from the module's RAM;
             POST writes NAME=value lines (or "reset") into the device's stored
-            set, applies it and reads back. The AgroLine tablet app uses the
+            set, applies it and reads back. The tablet app uses the
             default path to keep the module at the values in its settings file.
 
     config STREAM_ROUTE_FLASH

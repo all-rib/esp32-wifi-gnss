@@ -1,8 +1,8 @@
 /*
  * GNSS UART ingestion, NMEA pairing, and timer-based quality selection.
  *
- * The parser and UART2 baud scan are adapted from the GNSS path in
- * /home/allan/git/personal/usb-serial-mocker/main/main.c. Unlike that bridge,
+ * The parser and UART2 baud scan are adapted from the GNSS path of the
+ * author's usb-serial-mocker bridge (main/main.c). Unlike that bridge,
  * this firmware publishes the best pair on a timer instead of after N pairs.
  *
  * The tasks deliberately communicate through bounded queues:

@@ -1,7 +1,7 @@
 # M10 configuration validation — 2026-10-09
 
-Worktree: `AgroLine-Antenna-gnss`, branch `gnss-m10-config`, based on
-`987dcae`. The implementation is still uncommitted. This continues Claude's
+Branch `gnss-m10-config`, an earlier copy of the M10 work. The
+implementation is still uncommitted. This continues Claude's
 GNSS/BeiDou work; router support and generic device pages remain deferred.
 
 ## Continuation fixes

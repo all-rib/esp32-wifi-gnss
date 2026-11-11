@@ -1,8 +1,6 @@
 # ESP32 SoftAP byte stream
 
-New here? Start with [`docs/developer-guide.md`](docs/developer-guide.md): the
-whole system (hardware, tablet app, OTA, what must not change). AI agents:
-[`AGENTS.md`](AGENTS.md).
+AI agents: read [`AGENTS.md`](AGENTS.md) too.
 
 ESP-IDF SoftAP with GNSS read and mock-input endpoints:
 
@@ -191,9 +189,9 @@ firmware defaults apply again.
 
 A baud change is applied with switch-and-confirm (NMEA plus read-back at the
 new rate). A change to any `CFG-SIGNAL-*` key restarts the module's GNSS
-engine; `/stream` pauses for 1-2 s. The tablet app keeps its desired values in
-`unity-gps/Assets/Resources/GnssSettings/m10.json` and runs read → compare →
-write differences → read back on every antenna connect.
+engine; `/stream` pauses for 1-2 s. The tablet app keeps its own desired
+values and runs read → compare → write differences → read back on every
+antenna connect.
 
 ### Legacy BeiDou route
 
@@ -344,7 +342,7 @@ build occupies `882400` bytes and leaves `166176` bytes of slot headroom.
 The firmware version is `PROJECT_VER` (`a.b.c`) in the top-level
 `CMakeLists.txt`. `GET /flash/status`, `GET /info` and the boot log report it as
 `<a.b.c>+<ELF SHA-256 prefix>-<flavor>`, for example `1.3.0+9048d9a02-main`.
-The AgroLine tablet app offers an update only when the image it carries has a
+The tablet app offers an update only when the image it carries has a
 higher `a.b.c` than the device, so raise the version for every release.
 
 Flash this layout over USB once before trying remote updates:
@@ -530,7 +528,7 @@ The full test needs:
 
 ```text
 USB UART: /dev/ttyUSB0-99 or /dev/ttyACM0-99
-SoftAP:   esp32_wifi / esp32stream by default
+SoftAP:   the network in sdkconfig (esp32_wifi / esp32stream)
 HTTP:     http://192.168.4.1/flash
 ```
 
@@ -598,19 +596,29 @@ GNSS mocking: success
 real GNSS: warning (no GNSS data available)
 ```
 
-By default the full target stops the host `wpa_supplicant`/DHCP stack for
-`wlan0`, starts a temporary `wpa_supplicant` for `esp32_wifi`, obtains DHCP,
-and then verifies `http://192.168.4.1/flash/status`. That requires root or
-passwordless `sudo`; if the host is already connected manually, run the Python
-runner with `--no-manage-wifi`.
+Wi-Fi targets require a dedicated test interface (for example a USB Wi-Fi
+adapter) passed explicitly as `TEST_WIFI_IFACE`; there is no default. The
+runner refuses to manage an interface that holds the host's default route or
+that another `wpa_supplicant` is attached to, so it can never take over the
+machine's main network. On the chosen interface it starts a temporary
+`wpa_supplicant` for the network the firmware is built with (read from
+`sdkconfig`, else `sdkconfig.defaults`) and assigns a static address on the
+ESP's `/24` (`.254`, outside the SoftAP DHCP pool). No DHCP client runs at
+any point — the host's own `dhcpcd`, `/etc/resolv.conf`, and default route
+are never touched, in setup or teardown. Teardown kills only the supplicant
+the runner started, then flushes and downs the test interface.
+
+Managing the interface requires root or passwordless `sudo`; if the host is
+already connected manually, run the Python runner with `--no-manage-wifi`
+instead (no interface needed).
 
 The runner auto-discovers `/dev/ttyUSB*` and `/dev/ttyACM*` devices and probes
-them with `esptool`. Override the port, HTTP base URL, Wi-Fi interface, or AP
-credentials when needed:
+them with `esptool`. Override the port, HTTP base URL, or AP credentials when
+needed:
 
 ```sh
-make test-hardware PORT=/dev/ttyUSB1 TEST_BASE_URL=http://192.168.4.1
-make test-hardware TEST_WIFI_IFACE=wlan0 TEST_WIFI_SSID=esp32_wifi TEST_WIFI_PASSWORD=esp32stream
+make test-hardware TEST_WIFI_IFACE=wlan1 PORT=/dev/ttyUSB1
+make test-hardware TEST_WIFI_IFACE=wlan1 TEST_WIFI_SSID=other-ssid TEST_WIFI_PASSWORD=other-password
 ```
 
 The same runner is exposed through generated Ninja targets:
@@ -625,7 +633,7 @@ ninja -C build hardware-test
 For Ninja, pass runtime overrides through the environment:
 
 ```sh
-ESP_TEST_PORT=/dev/ttyUSB1 ESP_TEST_BASE_URL=http://192.168.4.1 ninja -C build hardware-test
+ESP_TEST_WIFI_IFACE=wlan1 ESP_TEST_PORT=/dev/ttyUSB1 ninja -C build hardware-test
 ```
 
 The firmware prints deterministic UART markers:
@@ -693,22 +701,18 @@ ESP-IDF v6.0.1 also generates a target named `monitor`, but its CMake wrapper
 returns immediately in this local setup instead of keeping the terminal
 attached. Exit `serial-monitor` with `Ctrl+]`.
 
-The firmware has two Wi-Fi networks, one per build profile:
+The Wi-Fi network is set in `sdkconfig.defaults`:
 
-| Profile | SSID | Password | Build |
-| --- | --- | --- | --- |
-| bench (default) | `esp32_wifi` | `esp32stream` | `make build` |
-| field | `AgroLine-GNSS` | `agroline123` | `make build PROFILE=field` |
+```text
+SSID:     esp32_wifi
+Password: esp32stream
+```
 
-The field profile applies `sdkconfig.field` on top of `sdkconfig.defaults` and
-builds in `build-field/` with its own `sdkconfig`, so it never changes the bench
-configuration. Every `make` target takes `PROFILE=field`, for example
-`make flash PROFILE=field`. The AgroLine tablet app knows both networks and
-rejoins them by itself after an OTA restart.
-
-An ignored local `sdkconfig` can override the bench values. The credentials,
-station count, HTTP client count, and GNSS selection options can be changed
-under `ESP32 stream configuration` and `GNSS library` in `menuconfig`.
+`sdkconfig.defaults` seeds a new `sdkconfig` only: a local `sdkconfig` (not
+tracked) keeps its own values, so delete it or use `menuconfig` after changing
+a default. The credentials, station count, HTTP client count, and GNSS
+selection options are under `Antenna configuration` and `GNSS library` in
+`menuconfig`.
 
 After connecting to the AP:
 
