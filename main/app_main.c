@@ -24,6 +24,7 @@
 #include "http_stream.h"
 #include "log_stream.h"
 #include "ota_update.h"
+#include "relay_bench.h"
 #include "wifi_ap.h"
 
 #ifdef GNSS_SERIAL_SELFTEST
@@ -112,6 +113,9 @@ void app_main(void)
 	ESP_ERROR_CHECK(ota_update_stack_init());
 
 	init_nvs();
+
+	/* THROWAWAY (relay-bench-scratch): section-relays Phase 1 bench gate. */
+	ESP_ERROR_CHECK(relay_bench_start());
 
 	/*
 	 * Start the LED indicator early so its five-blink startup sequence runs while

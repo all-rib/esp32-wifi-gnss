@@ -1754,6 +1754,9 @@ esp_err_t gnss_stack_start_tasks(void)
 		return ESP_ERR_NO_MEM;
 	}
 
+	/* THROWAWAY (relay-bench-scratch): UART_NUM_2 belongs to the relay bench sender. */
+	(void)uart1_probe_task;
+#if 0
 	/* Probe UART1 in parallel — logs "UART1 locked/loopback/no" to UART0. */
 	created = xTaskCreatePinnedToCore(uart1_probe_task,
 					  "uart1_probe",
@@ -1765,6 +1768,7 @@ esp_err_t gnss_stack_start_tasks(void)
 	if (created != pdPASS) {
 		return ESP_ERR_NO_MEM;
 	}
+#endif
 
 	/*
 	 * gnss_init_task() launches gnss_uart_task() only after baud detection
