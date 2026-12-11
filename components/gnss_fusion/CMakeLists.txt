@@ -6,4 +6,4 @@ endif()
 idf_component_register(SRCS ${srcs}
                     INCLUDE_DIRS "include"
                     PRIV_INCLUDE_DIRS "private"
-                    PRIV_REQUIRES fusion bno055 mpu6050 esp_driver_i2c esp_timer nvs_flash supervisor)
+                    PRIV_REQUIRES fusion bno055 mpu6050 esp_driver_i2c esp_timer supervisor)

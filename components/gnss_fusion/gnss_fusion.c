@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "esp_attr.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_system.h"
@@ -28,8 +29,8 @@
 #include "freertos/task.h"
 #include "fusion.h"
 #include "nmea_fused.h"
-#include "nvs.h"
 #include "reset_ctl.h"
+#include "rtc_seal.h"
 #include "test_hooks.h"
 #include "sdkconfig.h"
 
@@ -48,16 +49,14 @@
 #define NAV_PVT_LEN 92
 #define PROBE_TRIES 10
 #define PROBE_GAP_MS 300
-#define MOUNT_SAVE_AFTER_S 120.0 /* a converged mount is saved once it stayed in use this long */
+#define MOUNT_KEEP_AFTER_S 120.0 /* a converged mount is offered to the tablet once it stayed in use this long */
 #define STATS_EVERY_S 60.0
 #define TEMP_EVERY_S 1.0 /* IMU temperature for the black box */
 #define EPOCHS 8
 #define PAIR_MAX 128             /* GNSS_NMEA_MAX_SENTENCE_LEN */
 #define REWRITE_WAIT_MS 30       /* the publisher sends the pair raw if the task takes longer */
 #define G0 9.80665f
-#define NVS_NS "fusion"
-#define NVS_KEY_MOUNT "mount"
-#define MOUNT_MAGIC 0x4d4e5431u /* "MNT1" */
+#define MOUNT_RTC_MAGIC 0x4d4e5432u /* "MNT2" */
 
 static const char *TAG = "fusion";
 
@@ -66,10 +65,31 @@ typedef struct {
 	uint8_t p[NAV_PVT_LEN];
 } pvt_msg_t;
 
+/* What the tablet should be offered for the mount (/keep, kind imu.mount, Phase 4A). */
+enum {
+	MOUNT_KEEP_NONE,   /* nothing: no mount, or the tablet has it */
+	MOUNT_KEEP_WAIT,   /* converged: offered once it stayed in use MOUNT_KEEP_AFTER_S */
+	MOUNT_KEEP_VALUE,  /* offer the mount (rows) as revision rev */
+	MOUNT_KEEP_FORGET, /* offer "-" (the mount was dropped) as revision rev */
+};
+
+/*
+ * The mount in RTC memory, sealed (rtc_seal.h): a deep sleep, a crash, a watchdog reset or a
+ * software restart keep it; a power-on loses it (the tablet gives it back through /keep, or the
+ * filter learns it again while driving). Nothing is in flash. 52 bytes.
+ */
 typedef struct {
 	uint32_t magic;
-	float rows[9];
-} mount_blob_t;
+	uint8_t known; /* 1 = rows hold the mount in use */
+	uint8_t keep;  /* MOUNT_KEEP_* */
+	uint8_t reserved[2];
+	uint32_t rev;  /* revision of the latest offer; counts up since power-on */
+	float rows[9]; /* forward/left/up in board axes */
+	uint32_t crc;
+} mount_rtc_t;
+RTC_SEAL_LAYOUT(mount_rtc_t);
+
+static RTC_NOINIT_ATTR mount_rtc_t s_mount; /* fusion task only */
 
 /* One pair handed from the publisher to the task (under s_lock). */
 typedef struct {
@@ -126,8 +146,8 @@ static double now_s(void)
 
 #define IMU_NAME "bno055"
 #define IMU_PERIOD_MS 10 /* 100 Hz, the chip's fusion output rate */
-#define BNO_SAVE_HOLD 100 /* samples a calibration level must hold before it is stored */
-#define NVS_KEY_PROFILE "bno_profile"
+#define BNO_SAVE_HOLD 100 /* samples a calibration level must hold before it is kept */
+#define BNO_RTC_MAGIC 0x424e4f31u /* "BNO1" */
 
 static bno055_t s_imu = {
 	.sda = CONFIG_GNSS_FUSION_I2C_SDA,
@@ -139,18 +159,23 @@ static uint8_t s_profile[BNO055_PROFILE_BYTES];
 static bool s_have_profile;
 static int s_calib_level, s_calib_hold;
 
+/* The chip's own calibration, kept in RTC memory (sealed): lost at a power-on, never in flash. */
+typedef struct {
+	uint32_t magic;
+	uint8_t profile[BNO055_PROFILE_BYTES];
+	uint8_t reserved[2];
+	uint32_t crc;
+} bno_rtc_t;
+RTC_SEAL_LAYOUT(bno_rtc_t);
+_Static_assert(BNO055_PROFILE_BYTES == 22, "bno_rtc_t padding assumes 22 profile bytes");
+static RTC_NOINIT_ATTR bno_rtc_t s_bno_rtc;
+
 static bool profile_load(void)
 {
-	nvs_handle_t h;
-	if (nvs_open(NVS_NS, NVS_READONLY, &h) != ESP_OK) {
+	if (!rtc_sealed(&s_bno_rtc, sizeof s_bno_rtc, BNO_RTC_MAGIC)) {
 		return false;
 	}
-	size_t len = sizeof s_profile;
-	const esp_err_t err = nvs_get_blob(h, NVS_KEY_PROFILE, s_profile, &len);
-	nvs_close(h);
-	if (err != ESP_OK || len != sizeof s_profile) {
-		return false;
-	}
+	memcpy(s_profile, s_bno_rtc.profile, sizeof s_profile);
 	int ff = 0;
 	for (size_t i = 0; i < sizeof s_profile; i++) {
 		ff += s_profile[i] == 0xFF;
@@ -190,19 +215,11 @@ static void profile_maybe_store(const bno055_sample_t *s)
 	uint8_t p[BNO055_PROFILE_BYTES];
 	esp_err_t err = bno055_get_profile(&s_imu, p);
 	if (err == ESP_OK && !(s_have_profile && !memcmp(p, s_profile, sizeof p))) {
-		nvs_handle_t h;
-		err = nvs_open(NVS_NS, NVS_READWRITE, &h);
-		if (err == ESP_OK) {
-			err = nvs_set_blob(h, NVS_KEY_PROFILE, p, sizeof p);
-			if (err == ESP_OK) {
-				err = nvs_commit(h);
-			}
-			nvs_close(h);
-		}
-		if (err == ESP_OK) {
-			memcpy(s_profile, p, sizeof p);
-			s_have_profile = true;
-		}
+		memset(&s_bno_rtc, 0, sizeof s_bno_rtc);
+		memcpy(s_bno_rtc.profile, p, sizeof p);
+		rtc_seal(&s_bno_rtc, sizeof s_bno_rtc, BNO_RTC_MAGIC);
+		memcpy(s_profile, p, sizeof p);
+		s_have_profile = true;
 	}
 	ESP_LOGI(TAG, "%s calibration level %d (0x%02x): %s", IMU_NAME, now, s->calib, esp_err_to_name(err));
 }
@@ -379,46 +396,63 @@ static esp_err_t imu_temp(int16_t *c10)
 
 #endif
 
-/* --- mount in NVS ----------------------------------------------------------------------------- */
+/* --- mount in RTC memory --------------------------------------------------------------------- */
 
+static void mount_seal(void)
+{
+	rtc_seal(&s_mount, sizeof s_mount, MOUNT_RTC_MAGIC);
+}
+
+/* At the fusion's start: the mount kept in RTC memory, if any. After a power-on: none, fresh state. */
 static bool mount_load(float rows[9])
 {
-	nvs_handle_t h;
-	if (nvs_open(NVS_NS, NVS_READONLY, &h) != ESP_OK) {
+	if (!rtc_sealed(&s_mount, sizeof s_mount, MOUNT_RTC_MAGIC) || s_mount.keep > MOUNT_KEEP_FORGET) {
+		memset(&s_mount, 0, sizeof s_mount);
+		mount_seal();
 		return false;
 	}
-	mount_blob_t b;
-	size_t len = sizeof b;
-	const esp_err_t err = nvs_get_blob(h, NVS_KEY_MOUNT, &b, &len);
-	nvs_close(h);
-	if (err != ESP_OK || len != sizeof b || b.magic != MOUNT_MAGIC) {
+	if (!s_mount.known) {
 		return false;
 	}
-	memcpy(rows, b.rows, sizeof b.rows);
+	for (int i = 0; i < 9; i++) {
+		if (!isfinite(s_mount.rows[i])) {
+			return false;
+		}
+	}
+	memcpy(rows, s_mount.rows, sizeof s_mount.rows);
 	return true;
 }
 
-static void mount_store(const float rows[9])
+/* The filter's mount converged (rows), or the health monitor dropped it (NULL). */
+static void mount_keep(const float rows[9])
 {
-	nvs_handle_t h;
-	esp_err_t err = nvs_open(NVS_NS, NVS_READWRITE, &h);
-	if (err == ESP_OK) {
-		if (rows) {
-			mount_blob_t b = { .magic = MOUNT_MAGIC };
-			memcpy(b.rows, rows, sizeof b.rows);
-			err = nvs_set_blob(h, NVS_KEY_MOUNT, &b, sizeof b);
-		} else {
-			err = nvs_erase_key(h, NVS_KEY_MOUNT);
-			if (err == ESP_ERR_NVS_NOT_FOUND) {
-				err = ESP_OK;
-			}
-		}
-		if (err == ESP_OK) {
-			err = nvs_commit(h);
-		}
-		nvs_close(h);
+	if (rows) {
+		s_mount.known = 1;
+		s_mount.keep = MOUNT_KEEP_WAIT;
+		memcpy(s_mount.rows, rows, sizeof s_mount.rows);
+	} else {
+		s_mount.known = 0;
+		s_mount.keep = MOUNT_KEEP_FORGET;
+		s_mount.rev++;
+		memset(s_mount.rows, 0, sizeof s_mount.rows);
 	}
-	ESP_LOGI(TAG, "mount %s: %s", rows ? "saved" : "erased", esp_err_to_name(err));
+	mount_seal();
+	if (rows) {
+		ESP_LOGI(TAG, "mount kept in RTC memory; offered to the tablet if still in use after %.0f s",
+			 MOUNT_KEEP_AFTER_S);
+	} else {
+		ESP_LOGI(TAG, "mount forgotten in RTC memory; the tablet is asked to forget it (rev %u)",
+			 (unsigned)s_mount.rev);
+	}
+}
+
+/* The converged mount stayed in use MOUNT_KEEP_AFTER_S: offer it to the tablet (/keep, Phase 4A). */
+static void mount_offer(void)
+{
+	s_mount.keep = MOUNT_KEEP_VALUE;
+	s_mount.rev++;
+	mount_seal();
+	ESP_LOGI(TAG, "mount offered to the tablet (imu.mount rev %u)", (unsigned)s_mount.rev);
 }
 
 static uint32_t rd_u32(const uint8_t *p)
@@ -596,7 +630,7 @@ static void fusion_task(void *arg)
 	s_f = f;
 	xSemaphoreGive(s_lock);
 	ESP_LOGI(TAG, "%s found, mount %s; filter %u bytes, free heap %u", IMU_NAME,
-		 have_mount ? "from NVS" : "not known yet (found while driving)", (unsigned)sizeof *f,
+		 have_mount ? "from RTC memory" : "not known yet (found while driving)", (unsigned)sizeof *f,
 		 (unsigned)esp_get_free_heap_size());
 	s_active = true;
 	if (s_imu_found) {
@@ -604,8 +638,9 @@ static void fusion_task(void *arg)
 	}
 
 	const double t_start = now_s();
-	double save_at = 0, next_stats = t_start + STATS_EVERY_S, next_temp = t_start;
-	float pending[9];
+	/* a mount kept in RTC memory that was still waiting for its offer waits again from here */
+	double offer_at = have_mount && s_mount.keep == MOUNT_KEEP_WAIT ? t_start + MOUNT_KEEP_AFTER_S : 0;
+	double next_stats = t_start + STATS_EVERY_S, next_temp = t_start;
 	const TickType_t period = pdMS_TO_TICKS(IMU_PERIOD_MS) > 0 ? pdMS_TO_TICKS(IMU_PERIOD_MS) : 1;
 	TickType_t next = xTaskGetTickCount() + period;
 	/* On the task watchdog from here (the IMU probe above may take a few seconds): a stuck poll
@@ -657,18 +692,18 @@ static void fusion_task(void *arg)
 
 		const double t = now_s();
 		if (ev > 0) {
-			ESP_LOGI(TAG, "mount converged; saved if still in use in %.0f s", MOUNT_SAVE_AFTER_S);
-			memcpy(pending, rows, sizeof pending);
-			save_at = t + MOUNT_SAVE_AFTER_S;
+			ESP_LOGI(TAG, "mount converged");
+			mount_keep(rows);
+			offer_at = t + MOUNT_KEEP_AFTER_S;
 		} else if (ev < 0) {
 			ESP_LOGW(TAG, "mount dropped (forward bias): finding it again while driving");
-			save_at = 0;
-			mount_store(NULL);
+			offer_at = 0;
+			mount_keep(NULL);
 		}
-		if (save_at > 0 && t >= save_at) {
-			save_at = 0;
-			if (mount_ok) {
-				mount_store(pending);
+		if (offer_at > 0 && t >= offer_at) {
+			offer_at = 0;
+			if (mount_ok && s_mount.keep == MOUNT_KEEP_WAIT) {
+				mount_offer();
 			}
 		}
 		if (t >= next_temp) {
