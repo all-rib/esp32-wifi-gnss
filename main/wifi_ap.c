@@ -69,6 +69,9 @@ esp_err_t wifi_ap_stack_init(void)
 
 	wifi_init_config_t config = WIFI_INIT_CONFIG_DEFAULT();
 	ESP_ERROR_CHECK(esp_wifi_init(&config));
+	/* Flash keeps only firmware and OTA state: the Wi-Fi driver keeps its config in RAM
+	 * (CONFIG_ESP_WIFI_NVS_ENABLED is off too; this holds whatever the sdkconfig says). */
+	ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
 	ESP_ERROR_CHECK(esp_event_handler_instance_register(WIFI_EVENT,
 							    ESP_EVENT_ANY_ID,
 							    &wifi_event_handler,
