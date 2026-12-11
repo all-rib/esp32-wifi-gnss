@@ -13,7 +13,9 @@
  *   only the part itself is retried.
  * - A part that was switched off gets another try every RP_STABLE_S. A part that then works for
  *   RP_STABLE_S is back to normal (rp_part_ok).
- * The caller keeps the record per firmware image (a new image starts from zero).
+ * The caller keeps the record per firmware image (a new image starts from zero), in RTC memory
+ * (rp_rtc_t below): it survives crashes, watchdog resets, restarts and deep sleep, and a power-on
+ * starts from zero. Nothing of it is in flash.
  */
 #include <stdbool.h>
 #include <stdint.h>
@@ -80,6 +82,43 @@ rp_restart_t rp_restart(rp_record_t *r, uint8_t part, uint32_t uptime_s);
  * the record changed (store it).
  */
 bool rp_part_ok(rp_record_t *r, uint8_t part);
+
+/* --- the record in RTC memory --- */
+
+#define RP_ELF_LEN 17             /* ELF SHA-256 prefix: 16 hex digits and the NUL */
+#define RP_RTC_MAGIC 0x52535432u  /* "RST2" */
+
+/*
+ * What reset_ctl keeps in RTC memory (RTC_NOINIT_ATTR): the record, what runs now and whether this
+ * boot is stable. Valid only when sealed (rtc_seal.h) and written by the same image (elf); a
+ * power-on, another image or a bad CRC read as "nothing kept". 32 bytes, no padding.
+ */
+typedef struct {
+	uint32_t magic;
+	char elf[RP_ELF_LEN]; /* the image that wrote it */
+	uint8_t running;      /* RP_PART_* whose task runs now */
+	uint8_t stable;       /* 1 = this boot reached RP_STABLE_S */
+	rp_record_t rec;
+	uint32_t crc;
+} rp_rtc_t;
+
+/*
+ * At boot, once, before any part starts: takes what the previous boot left in *rtc when it is valid
+ * for this image, applies rp_boot to it, and leaves *rtc sealed for this boot (nothing running, not
+ * stable). Fills *rec (zero when nothing was kept), *last_stable and *running (what the previous
+ * boot left). Returns true when the previous boot's record was kept.
+ */
+bool rp_rtc_boot(rp_rtc_t *rtc, const char *elf, rp_boot_t boot, uint8_t parts, rp_record_t *rec,
+		 bool *last_stable, uint8_t *running);
+
+/* After a change of the record (rp_stable, rp_restart, rp_part_ok): stores it and seals. */
+void rp_rtc_put(rp_rtc_t *rtc, const rp_record_t *rec);
+
+/* The part's task started (true) or stopped (false); seals. */
+void rp_rtc_running(rp_rtc_t *rtc, uint8_t part, bool running);
+
+/* This boot reached RP_STABLE_S; seals. */
+void rp_rtc_stable(rp_rtc_t *rtc);
 
 /* "imu", "gnss", "imu+gnss" or "none", for logs. */
 const char *rp_parts_name(uint8_t parts);

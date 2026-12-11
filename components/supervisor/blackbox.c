@@ -20,19 +20,12 @@
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
-#include "nvs.h"
 #include "xtensa/corebits.h"
 #include "xtensa_context.h"
 
 #include "flash_count.h"
 #include "reset_ctl.h"
 
-#define NVS_NS "bbox"
-#define NVS_META "meta"
-#define NVS_CKPT "ckpt"
-#define META_VERSION 1
-#define CKPT_VERSION 1
-#define CHECKPOINT_S 60
 #define RTC_MAGIC 0x42423031u /* "BB01": the RTC box below was set up by a boot */
 #define JSON_BUF 2048
 
@@ -66,35 +59,17 @@ typedef struct {
 } rtc_box_t;
 
 static RTC_NOINIT_ATTR rtc_box_t s_rtc;
-static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED; /* guards s_rtc outside the panic handler */
+/* The records of the last BB_RING ended boots and the boot count since power-on (bb_core.h), sealed.
+ * Nothing of the black box is in flash: a power-on loses it all. */
+static RTC_NOINIT_ATTR bb_ring_t s_ring;
+static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED; /* guards s_rtc outside the panic handler, and s_ring */
 
-/* NVS: boot count and the next record number. */
-typedef struct {
-	uint8_t version;
-	uint8_t reserved[3];
-	uint32_t boot; /* the latest boot; 0 = none yet */
-	uint32_t next_seq;
-} meta_t;
-
-/* NVS: the latest snapshot, for a boot whose RTC memory a power cut wiped. */
-typedef struct {
-	uint8_t version;
-	uint8_t n_events;
-	int16_t temp_max_c10;
-	uint32_t boot;
-	char elf[BB_ELF_LEN + 3];
-	bb_snap_t last;
-	bb_event_t ev[BB_REC_EVENTS];
-} ckpt_t;
-
-static meta_t s_meta;
-static uint32_t s_boot; /* this boot's number; 0 = the black box is not running */
+static uint32_t s_boot; /* this boot's number since power-on; 0 = the black box is not running */
 static uint8_t s_reason; /* how the previous boot ended */
 static const blackbox_sources_t *s_src;
 static bb_detect_t s_det;
 static bb_snap_t *s_prev; /* the ended boot's last minute, oldest first (RTC source only) */
 static uint16_t s_prev_count;
-static uint32_t s_next_ckpt;
 
 typedef struct {
 	uint32_t last; /* counter value at its last change */
@@ -139,7 +114,6 @@ static void push_event(const bb_event_t *e)
 		bb_event_text(line, sizeof line, e);
 		ESP_LOGW(TAG, "event: %s", line);
 	}
-	s_next_ckpt = 0; /* to flash at the next tick, in case the power goes next */
 }
 
 void blackbox_event(uint8_t code, uint8_t a, int16_t b)
@@ -237,63 +211,6 @@ void esp_task_wdt_isr_user_handler(void)
 	esp_task_wdt_print_triggered_tasks(wdt_name, &w, NULL);
 }
 
-/* --- flash --- */
-
-static bool nvs_read(const char *key, void *dst, size_t size)
-{
-	nvs_handle_t h;
-	if (nvs_open(NVS_NS, NVS_READONLY, &h) != ESP_OK) {
-		return false;
-	}
-	size_t len = size;
-	const bool ok = nvs_get_blob(h, key, dst, &len) == ESP_OK && len == size;
-	nvs_close(h);
-	return ok;
-}
-
-static void nvs_write(const char *key, const void *src, size_t size)
-{
-	nvs_handle_t h;
-	esp_err_t err = nvs_open(NVS_NS, NVS_READWRITE, &h);
-	if (err == ESP_OK) {
-		err = nvs_set_blob(h, key, src, size);
-		if (err == ESP_OK) {
-			err = nvs_commit(h);
-		}
-		nvs_close(h);
-	}
-	if (err != ESP_OK) {
-		ESP_LOGW(TAG, "%s not stored: %s", key, esp_err_to_name(err));
-	}
-}
-
-static void record_key(char key[8], uint32_t seq)
-{
-	snprintf(key, 8, "r%u", (unsigned)(seq % BLACKBOX_RECORDS));
-}
-
-static bool record_read(uint32_t seq, bb_record_t *r)
-{
-	char key[8];
-	record_key(key, seq);
-	return nvs_read(key, r, sizeof *r) && r->seq == seq;
-}
-
-static void checkpoint(const bb_snap_t *s)
-{
-	ckpt_t c;
-	memset(&c, 0, sizeof c);
-	c.version = CKPT_VERSION;
-	c.boot = s_boot;
-	c.last = *s;
-	taskENTER_CRITICAL(&s_lock);
-	memcpy(c.elf, s_rtc.elf, sizeof c.elf);
-	c.temp_max_c10 = s_rtc.temp_max_c10;
-	c.n_events = last_events(c.ev, BB_REC_EVENTS);
-	taskEXIT_CRITICAL(&s_lock);
-	nvs_write(NVS_CKPT, &c, sizeof c);
-}
-
 /* --- boot --- */
 
 static void empty_snap(bb_snap_t *s)
@@ -304,18 +221,16 @@ static void empty_snap(bb_snap_t *s)
 	s->imu_age_s = BB_AGE_NONE;
 }
 
-/* What is known about the boot that just ended. */
+/* What is known about the boot that just ended (the RTC box, when it is that boot's). */
 static void build_record(bb_record_t *r, esp_reset_reason_t why)
 {
 	memset(r, 0, sizeof *r);
-	r->seq = s_meta.next_seq;
-	r->boot = s_meta.boot;
+	r->boot = s_ring.hdr.boot;
 	r->reason = (uint8_t)why;
 	r->temp_max_c10 = BB_TEMP_NONE;
 	empty_snap(&r->last);
 
-	ckpt_t c;
-	if (why != ESP_RST_POWERON && rtc_valid() && s_rtc.boot == s_meta.boot) {
+	if (rtc_valid() && s_rtc.boot == s_ring.hdr.boot) {
 		r->source = BB_SRC_RTC;
 		memcpy(r->elf, s_rtc.elf, sizeof r->elf);
 		r->temp_max_c10 = s_rtc.temp_max_c10;
@@ -333,13 +248,6 @@ static void build_record(bb_record_t *r, esp_reset_reason_t why)
 				s_prev_count = s_rtc.count;
 			}
 		}
-	} else if (nvs_read(NVS_CKPT, &c, sizeof c) && c.version == CKPT_VERSION && c.boot == s_meta.boot) {
-		r->source = BB_SRC_CHECKPOINT;
-		memcpy(r->elf, c.elf, sizeof r->elf);
-		r->last = c.last;
-		r->temp_max_c10 = c.temp_max_c10;
-		r->n_events = c.n_events <= BB_REC_EVENTS ? c.n_events : BB_REC_EVENTS;
-		memcpy(r->ev, c.ev, sizeof r->ev);
 	}
 	r->elf[BB_ELF_LEN - 1] = '\0';
 }
@@ -348,19 +256,13 @@ void blackbox_boot(void)
 {
 	const esp_reset_reason_t why = esp_reset_reason();
 	s_reason = (uint8_t)why;
-	if (!nvs_read(NVS_META, &s_meta, sizeof s_meta) || s_meta.version != META_VERSION) {
-		memset(&s_meta, 0, sizeof s_meta);
-		s_meta.version = META_VERSION;
-	}
+	const bool kept = bb_ring_open(&s_ring); /* false: RTC memory was lost (power-on) */
 
-	if (s_meta.boot) {
+	if (kept && s_ring.hdr.boot) {
 		bb_record_t *r = malloc(sizeof *r);
 		if (r) {
 			build_record(r, why);
-			char key[8];
-			record_key(key, r->seq);
-			nvs_write(key, r, sizeof *r);
-			s_meta.next_seq++;
+			bb_ring_push(&s_ring, r);
 			const size_t cap = 768;
 			char *line = malloc(cap);
 			if (line) {
@@ -376,11 +278,9 @@ void blackbox_boot(void)
 			free(r);
 		}
 	} else {
-		ESP_LOGI(TAG, "first boot with the black box: nothing recorded before it");
+		ESP_LOGI(TAG, "RTC memory empty (power-on): nothing known about earlier boots");
 	}
-	s_meta.boot++;
-	s_boot = s_meta.boot;
-	nvs_write(NVS_META, &s_meta, sizeof s_meta);
+	s_boot = bb_ring_new_boot(&s_ring);
 
 	char elf[BB_ELF_LEN];
 	esp_app_get_elf_sha256(elf, sizeof elf);
@@ -391,7 +291,10 @@ void blackbox_boot(void)
 	s_rtc.temp_max_c10 = BB_TEMP_NONE;
 	s_rtc.magic = RTC_MAGIC;
 	taskEXIT_CRITICAL(&s_lock);
-	ESP_LOGI(TAG, "boot %u, image %s; GET %s for the records", (unsigned)s_boot, elf, BLACKBOX_ROUTE);
+	ESP_LOGI(TAG, "boot %u since power-on, image %s; %u ended-boot record(s) in RTC memory, %u not kept by the "
+		      "tablet, %u dropped; GET %s for them",
+		 (unsigned)s_boot, elf, (unsigned)s_ring.hdr.count, bb_ring_pending(&s_ring),
+		 (unsigned)s_ring.hdr.dropped, BLACKBOX_ROUTE);
 }
 
 void blackbox_set_sources(const blackbox_sources_t *sources)
@@ -478,10 +381,6 @@ void blackbox_tick(uint32_t uptime_s)
 	for (int i = 0; i < n; i++) {
 		push_event(&ev[i]);
 	}
-	if (uptime_s >= s_next_ckpt) {
-		checkpoint(&s);
-		s_next_ckpt = uptime_s + CHECKPOINT_S;
-	}
 }
 
 /* --- Wi-Fi stations --- */
@@ -523,7 +422,7 @@ static esp_err_t send_str(httpd_req_t *req, const char *s)
 static esp_err_t blackbox_get(httpd_req_t *req)
 {
 	char *buf = malloc(JSON_BUF);
-	bb_record_t *r = malloc(sizeof *r);
+	bb_slot_t *r = malloc(sizeof *r);
 	if (!buf || !r) {
 		free(buf);
 		free(r);
@@ -537,22 +436,20 @@ static esp_err_t blackbox_get(httpd_req_t *req)
 		now = s_rtc.snap[(s_rtc.head + BB_SNAPS - 1) % BB_SNAPS];
 	}
 	memcpy(elf, s_rtc.elf, sizeof elf);
+	const unsigned dropped = (unsigned)s_ring.hdr.dropped;
 	taskEXIT_CRITICAL(&s_lock);
 	elf[BB_ELF_LEN - 1] = '\0';
 
-	nvs_stats_t st = { 0 };
-	nvs_get_stats(NULL, &st);
 	flash_count_t fc;
 	flash_count_get(&fc);
 	httpd_resp_set_type(req, "application/json");
 	esp_err_t err;
 	int n = snprintf(buf, JSON_BUF,
 			 "{\"boot\":%u,\"boot_after\":\"%s\",\"meaning\":\"%s\",\"elf\":\"%s\",\"uptime_s\":%u,"
-			 "\"nvs_entries_used\":%u,\"nvs_entries_free\":%u,\"flash_writes\":%lu,\"flash_writes_ota\":%lu,"
-			 "\"flash_last\":",
+			 "\"keep_dropped\":%u,\"flash_writes\":%lu,\"flash_writes_ota\":%lu,\"flash_last\":",
 			 (unsigned)s_boot, bb_reason_name(s_reason), bb_reason_text(s_reason), elf,
-			 (unsigned)(esp_timer_get_time() / 1000000), (unsigned)st.used_entries,
-			 (unsigned)st.free_entries, (unsigned long)fc.writes, (unsigned long)fc.writes_ota);
+			 (unsigned)(esp_timer_get_time() / 1000000), dropped, (unsigned long)fc.writes,
+			 (unsigned long)fc.writes_ota);
 	n += fc.writes ? snprintf(buf + n, JSON_BUF - n, "{\"op\":\"%s\",\"addr\":\"0x%06lx\",\"len\":%lu},\"now\":",
 				  fc.last_op == 'e' ? "erase" : "write", (unsigned long)fc.last_addr,
 				  (unsigned long)fc.last_len)
@@ -566,8 +463,14 @@ static esp_err_t blackbox_get(httpd_req_t *req)
 		err = send_str(req, ",\"records\":[");
 	}
 	bool first = true;
-	for (uint32_t i = 0; err == ESP_OK && i < BLACKBOX_RECORDS && i < s_meta.next_seq; i++) {
-		if (!record_read(s_meta.next_seq - 1 - i, r)) {
+	for (unsigned i = 0; err == ESP_OK && i < BB_RING; i++) {
+		taskENTER_CRITICAL(&s_lock);
+		const bb_slot_t *slot = bb_ring_get(&s_ring, i);
+		if (slot) {
+			*r = *slot;
+		}
+		taskEXIT_CRITICAL(&s_lock);
+		if (!slot) {
 			continue;
 		}
 		if (!first) {
@@ -575,7 +478,7 @@ static esp_err_t blackbox_get(httpd_req_t *req)
 		}
 		first = false;
 		if (err == ESP_OK) {
-			err = send(req, buf, bb_json_record(buf, JSON_BUF, r));
+			err = send(req, buf, bb_json_slot(buf, JSON_BUF, r));
 		}
 	}
 	if (err == ESP_OK) {

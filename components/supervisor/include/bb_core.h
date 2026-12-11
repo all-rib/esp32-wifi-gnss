@@ -1,8 +1,9 @@
 #pragma once
 /*
  * Black box, the part without ESP-IDF (host-tested, tools/test/blackbox_host_test.c): the record
- * layout, the events seen from one snapshot to the next, and the text and JSON that the boot log
- * and GET /blackbox show. The ESP side is blackbox.c.
+ * layout, the ring of ended-boot records kept in RTC memory, the events seen from one snapshot to
+ * the next, and the text and JSON that the boot log and GET /blackbox show. The ESP side is
+ * blackbox.c.
  */
 #include <stdbool.h>
 #include <stddef.h>
@@ -86,13 +87,13 @@ typedef struct {
 enum {
 	BB_SRC_NONE,       /* nothing known about the boot that ended */
 	BB_SRC_RTC,        /* RTC memory: the last second before the end (crash, watchdog, brownout, restart) */
-	BB_SRC_CHECKPOINT, /* RTC memory was lost (power cut): the last minute checkpoint in flash */
+	BB_SRC_CHECKPOINT, /* firmware before the no-flash rule only: a checkpoint in flash after a power cut */
 };
 
-/* How one boot ended, written once at the next boot. */
+/* How one boot ended, written once at the next boot. 368 bytes. */
 typedef struct {
-	uint32_t seq;          /* record number, counts up */
-	uint32_t boot;         /* the boot that ended, by boot count */
+	uint32_t seq;          /* record number since power-on, counts up */
+	uint32_t boot;         /* the boot that ended, counted since power-on */
 	uint8_t reason;        /* esp_reset_reason_t of the next boot, i.e. how this one ended */
 	uint8_t source;        /* BB_SRC_* */
 	uint8_t n_events;
@@ -104,6 +105,62 @@ typedef struct {
 	bb_crash_t crash;      /* only when crash.valid or crash.wdt_uptime_s */
 	bb_event_t ev[BB_REC_EVENTS]; /* the last events, oldest first */
 } bb_record_t;
+
+/*
+ * --- the ring of ended-boot records, in RTC memory ---
+ *
+ * RTC memory survives a crash, a watchdog reset, a brownout reset, a software restart and deep
+ * sleep; a power-on loses it. The ring keeps the last BB_RING records there, each sealed on its own
+ * (rtc_seal.h), plus a header with the boot count since power-on. Each record carries a revision
+ * and a "kept" flag for the tablet (/keep, kind bb.record): a record pushed out before the tablet
+ * kept it counts in `dropped`.
+ */
+#define BB_RING 4
+#define BB_RING_MAGIC 0x42424832u /* "BBH2": the header */
+#define BB_SLOT_MAGIC 0x42425332u /* "BBS2": one record */
+
+typedef struct {
+	uint32_t magic;
+	uint32_t rev;   /* revision for /keep, from 1 since power-on; 0 = empty slot */
+	uint8_t kept;   /* 1 = the tablet acknowledged it */
+	uint8_t reserved[3];
+	bb_record_t rec;
+	uint32_t crc;
+} bb_slot_t;
+
+typedef struct {
+	uint32_t magic;
+	uint32_t boot;     /* boots since power-on: the latest one (0 = none yet) */
+	uint32_t next_seq; /* record number of the next ended boot */
+	uint32_t next_rev; /* revision of the next record */
+	uint32_t dropped;  /* records pushed out before the tablet kept them */
+	uint16_t head;     /* the slot the next record goes to */
+	uint16_t count;    /* slots in use */
+	uint32_t crc;
+} bb_ring_hdr_t;
+
+typedef struct {
+	bb_ring_hdr_t hdr;
+	bb_slot_t slot[BB_RING];
+} bb_ring_t;
+
+/* At boot: true when *g holds a valid ring (kept since power-on); otherwise empties it, false. */
+bool bb_ring_open(bb_ring_t *g);
+
+/* Starts the next boot: returns its number (1 after a power-on). */
+uint32_t bb_ring_new_boot(bb_ring_t *g);
+
+/* Adds the record of an ended boot (sets its seq), pushing out the oldest. Returns its slot. */
+const bb_slot_t *bb_ring_push(bb_ring_t *g, bb_record_t *r);
+
+/* The i-th record, 0 = newest. NULL past the end or for a damaged slot. */
+const bb_slot_t *bb_ring_get(const bb_ring_t *g, unsigned i);
+
+/* The tablet kept revision rev: marks it kept. False when no record has it (an old ack). */
+bool bb_ring_ack(bb_ring_t *g, uint32_t rev);
+
+/* Records the tablet has not kept yet. */
+unsigned bb_ring_pending(const bb_ring_t *g);
 
 /* --- events between two snapshots --- */
 
@@ -147,3 +204,5 @@ size_t bb_event_text(char *buf, size_t cap, const bb_event_t *e);
 /* JSON objects (no trailing newline). Same buffer rules as bb_summary. */
 size_t bb_json_snap(char *buf, size_t cap, const bb_snap_t *s);
 size_t bb_json_record(char *buf, size_t cap, const bb_record_t *r);
+/* A ring record: bb_json_record plus "rev" and "kept". */
+size_t bb_json_slot(char *buf, size_t cap, const bb_slot_t *s);

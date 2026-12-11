@@ -1,6 +1,13 @@
 /* Reset policy: see reset_policy.h. Plain C, no ESP-IDF. */
 #include "reset_policy.h"
 
+#include <string.h>
+
+#include "rtc_seal.h"
+
+RTC_SEAL_LAYOUT(rp_rtc_t);
+_Static_assert(sizeof(rp_rtc_t) == 32, "rp_rtc_t has no padding");
+
 static int part_index(uint8_t part)
 {
 	for (int i = 0; i < (int)RP_PARTS; i++) {
@@ -96,4 +103,49 @@ const char *rp_boot_name(rp_boot_t boot)
 		return "brownout";
 	}
 	return "?";
+}
+
+bool rp_rtc_boot(rp_rtc_t *rtc, const char *elf, rp_boot_t boot, uint8_t parts, rp_record_t *rec,
+		 bool *last_stable, uint8_t *running)
+{
+	const bool kept = rtc_sealed(rtc, sizeof *rtc, RP_RTC_MAGIC) && !strncmp(rtc->elf, elf, RP_ELF_LEN);
+	memset(rec, 0, sizeof *rec);
+	*last_stable = false;
+	*running = 0;
+	if (kept) {
+		*rec = rtc->rec;
+		*last_stable = rtc->stable != 0;
+		*running = rtc->running;
+	}
+	rp_boot(rec, boot, *last_stable, *running, parts);
+
+	memset(rtc, 0, sizeof *rtc);
+	for (size_t i = 0; i + 1 < RP_ELF_LEN && elf[i]; i++) {
+		rtc->elf[i] = elf[i];
+	}
+	rtc->rec = *rec;
+	rtc_seal(rtc, sizeof *rtc, RP_RTC_MAGIC);
+	return kept;
+}
+
+void rp_rtc_put(rp_rtc_t *rtc, const rp_record_t *rec)
+{
+	rtc->rec = *rec;
+	rtc_seal(rtc, sizeof *rtc, RP_RTC_MAGIC);
+}
+
+void rp_rtc_running(rp_rtc_t *rtc, uint8_t part, bool running)
+{
+	if (running) {
+		rtc->running |= part;
+	} else {
+		rtc->running &= (uint8_t)~part;
+	}
+	rtc_seal(rtc, sizeof *rtc, RP_RTC_MAGIC);
+}
+
+void rp_rtc_stable(rp_rtc_t *rtc)
+{
+	rtc->stable = 1;
+	rtc_seal(rtc, sizeof *rtc, RP_RTC_MAGIC);
 }

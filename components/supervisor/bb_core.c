@@ -3,6 +3,14 @@
 
 #include <stdarg.h>
 #include <stdio.h>
+#include <string.h>
+
+#include "rtc_seal.h"
+
+RTC_SEAL_LAYOUT(bb_slot_t);
+RTC_SEAL_LAYOUT(bb_ring_hdr_t);
+_Static_assert(sizeof(bb_record_t) == 368, "bb_record_t is the bb.record payload (contract)");
+_Static_assert(sizeof(bb_slot_t) == 384 && sizeof(bb_ring_hdr_t) == 28, "no padding in the RTC ring");
 
 /* --- bounded writer --- */
 
@@ -374,56 +382,157 @@ size_t bb_json_snap(char *buf, size_t cap, const bb_snap_t *s)
 	return o.n;
 }
 
+/* The record's JSON object without its closing brace. */
+static void put_json_record(out_t *o, const bb_record_t *r);
+
 size_t bb_json_record(char *buf, size_t cap, const bb_record_t *r)
 {
 	out_t o = out_start(buf, cap);
-	put(&o, "{\"seq\":%u,\"boot\":%u,\"ended_by\":\"%s\",\"meaning\":", (unsigned)r->seq, (unsigned)r->boot,
+	put_json_record(&o, r);
+	put(&o, "}");
+	return o.n;
+}
+
+size_t bb_json_slot(char *buf, size_t cap, const bb_slot_t *s)
+{
+	out_t o = out_start(buf, cap);
+	put_json_record(&o, &s->rec);
+	put(&o, ",\"rev\":%u,\"kept\":%s}", (unsigned)s->rev, s->kept ? "true" : "false");
+	return o.n;
+}
+
+static void put_json_record(out_t *o, const bb_record_t *r)
+{
+	put(o, "{\"seq\":%u,\"boot\":%u,\"ended_by\":\"%s\",\"meaning\":", (unsigned)r->seq, (unsigned)r->boot,
 	    bb_reason_name(r->reason));
-	put_str(&o, bb_reason_text(r->reason), 128);
-	put(&o, ",\"source\":\"%s\"", bb_source_name(r->source));
+	put_str(o, bb_reason_text(r->reason), 128);
+	put(o, ",\"source\":\"%s\"", bb_source_name(r->source));
 	if (r->source == BB_SRC_NONE) {
-		put(&o, "}");
-		return o.n;
+		return;
 	}
-	put(&o, ",\"elf\":");
-	put_str(&o, r->elf, BB_ELF_LEN - 1);
-	put(&o, ",\"last\":");
-	put_json_snap(&o, &r->last);
-	put(&o, ",\"temp_max_c\":");
+	put(o, ",\"elf\":");
+	put_str(o, r->elf, BB_ELF_LEN - 1);
+	put(o, ",\"last\":");
+	put_json_snap(o, &r->last);
+	put(o, ",\"temp_max_c\":");
 	if (r->temp_max_c10 != BB_TEMP_NONE) {
-		put_c10(&o, r->temp_max_c10);
+		put_c10(o, r->temp_max_c10);
 	} else {
-		put(&o, "null");
+		put(o, "null");
 	}
 	const bb_crash_t *c = &r->crash;
 	if (c->valid || c->wdt_uptime_s) {
-		put(&o, ",\"crash\":{");
+		put(o, ",\"crash\":{");
 		if (c->valid) {
-			put(&o, "\"exception\":\"%s\",\"reason\":", bb_exception_name(c->exception));
-			put_str(&o, c->reason, sizeof c->reason);
-			put(&o, ",\"detail\":");
-			put_str(&o, c->detail, sizeof c->detail);
-			put(&o, ",\"task\":");
-			put_str(&o, c->task, sizeof c->task);
-			put(&o, ",\"core\":%u,\"pc\":\"0x%08x\",\"exccause\":%u,\"excvaddr\":\"0x%08x\",\"backtrace\":[",
+			put(o, "\"exception\":\"%s\",\"reason\":", bb_exception_name(c->exception));
+			put_str(o, c->reason, sizeof c->reason);
+			put(o, ",\"detail\":");
+			put_str(o, c->detail, sizeof c->detail);
+			put(o, ",\"task\":");
+			put_str(o, c->task, sizeof c->task);
+			put(o, ",\"core\":%u,\"pc\":\"0x%08x\",\"exccause\":%u,\"excvaddr\":\"0x%08x\",\"backtrace\":[",
 			    c->core, (unsigned)c->pc, (unsigned)c->exccause, (unsigned)c->excvaddr);
 			for (int i = 0; i < BB_BT && c->bt[i]; i++) {
-				put(&o, i ? ",\"0x%08x\"" : "\"0x%08x\"", (unsigned)c->bt[i]);
+				put(o, i ? ",\"0x%08x\"" : "\"0x%08x\"", (unsigned)c->bt[i]);
 			}
-			put(&o, "]%s", c->wdt_uptime_s ? "," : "");
+			put(o, "]%s", c->wdt_uptime_s ? "," : "");
 		}
 		if (c->wdt_uptime_s) {
-			put(&o, "\"wdt_uptime_s\":%u,\"wdt_tasks\":", (unsigned)c->wdt_uptime_s);
-			put_str(&o, c->wdt, sizeof c->wdt);
+			put(o, "\"wdt_uptime_s\":%u,\"wdt_tasks\":", (unsigned)c->wdt_uptime_s);
+			put_str(o, c->wdt, sizeof c->wdt);
 		}
-		put(&o, "}");
+		put(o, "}");
 	}
-	put(&o, ",\"events\":[");
+	put(o, ",\"events\":[");
 	for (int i = 0; i < r->n_events && i < BB_REC_EVENTS; i++) {
 		const bb_event_t *e = &r->ev[i];
-		put(&o, "%s{\"uptime_s\":%u,\"event\":\"%s\",\"a\":%u,\"b\":%d}", i ? "," : "", (unsigned)e->uptime_s,
+		put(o, "%s{\"uptime_s\":%u,\"event\":\"%s\",\"a\":%u,\"b\":%d}", i ? "," : "", (unsigned)e->uptime_s,
 		    bb_event_name(e->code), e->a, e->b);
 	}
-	put(&o, "]}");
-	return o.n;
+	put(o, "]");
+}
+
+/* --- the ring of ended-boot records --- */
+
+static bool ring_hdr_ok(const bb_ring_t *g)
+{
+	return rtc_sealed(&g->hdr, sizeof g->hdr, BB_RING_MAGIC) && g->hdr.head < BB_RING && g->hdr.count <= BB_RING;
+}
+
+bool bb_ring_open(bb_ring_t *g)
+{
+	if (ring_hdr_ok(g)) {
+		return true;
+	}
+	memset(g, 0, sizeof *g);
+	g->hdr.next_seq = 1;
+	g->hdr.next_rev = 1;
+	rtc_seal(&g->hdr, sizeof g->hdr, BB_RING_MAGIC);
+	return false;
+}
+
+uint32_t bb_ring_new_boot(bb_ring_t *g)
+{
+	g->hdr.boot++;
+	rtc_seal(&g->hdr, sizeof g->hdr, BB_RING_MAGIC);
+	return g->hdr.boot;
+}
+
+static bool slot_ok(const bb_slot_t *s)
+{
+	return rtc_sealed(s, sizeof *s, BB_SLOT_MAGIC) && s->rev != 0;
+}
+
+const bb_slot_t *bb_ring_push(bb_ring_t *g, bb_record_t *r)
+{
+	bb_slot_t *s = &g->slot[g->hdr.head];
+	if (g->hdr.count == BB_RING && slot_ok(s) && !s->kept) {
+		g->hdr.dropped++;
+	}
+	r->seq = g->hdr.next_seq++;
+	memset(s, 0, sizeof *s);
+	s->rev = g->hdr.next_rev++;
+	if (!g->hdr.next_rev) {
+		g->hdr.next_rev = 1; /* rev is 1..4294967295 */
+	}
+	s->rec = *r;
+	rtc_seal(s, sizeof *s, BB_SLOT_MAGIC);
+	g->hdr.head = (uint16_t)((g->hdr.head + 1) % BB_RING);
+	if (g->hdr.count < BB_RING) {
+		g->hdr.count++;
+	}
+	rtc_seal(&g->hdr, sizeof g->hdr, BB_RING_MAGIC);
+	return s;
+}
+
+const bb_slot_t *bb_ring_get(const bb_ring_t *g, unsigned i)
+{
+	if (i >= g->hdr.count) {
+		return NULL;
+	}
+	const bb_slot_t *s = &g->slot[(g->hdr.head + BB_RING - 1 - i) % BB_RING];
+	return slot_ok(s) ? s : NULL;
+}
+
+bool bb_ring_ack(bb_ring_t *g, uint32_t rev)
+{
+	for (unsigned i = 0; rev && i < BB_RING; i++) {
+		bb_slot_t *s = &g->slot[i];
+		if (slot_ok(s) && s->rev == rev) {
+			s->kept = 1;
+			rtc_seal(s, sizeof *s, BB_SLOT_MAGIC);
+			return true;
+		}
+	}
+	return false;
+}
+
+unsigned bb_ring_pending(const bb_ring_t *g)
+{
+	unsigned n = 0;
+	for (unsigned i = 0; i < g->hdr.count; i++) {
+		const bb_slot_t *s = bb_ring_get(g, i);
+		n += s && !s->kept;
+	}
+	return n;
 }

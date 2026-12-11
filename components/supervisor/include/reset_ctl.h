@@ -2,8 +2,10 @@
 /*
  * Reset controller: the crash-loop guard, and the only path to an ESP restart for a health reason.
  *
- * It keeps the reset policy's record (reset_policy.h) in NVS, per firmware image: a new image
- * starts from zero. At boot it reads why the last boot ended and decides which parts stay off.
+ * It keeps the reset policy's record (reset_policy.h) in RTC memory, per firmware image: a new
+ * image starts from zero, and so does a power-on (RTC memory is lost; nothing is in flash). A panic
+ * or watchdog reset keeps RTC memory, so the guard sees every crash boot of a crash loop. At boot it
+ * reads why the last boot ended and decides which parts stay off.
  * The AP, HTTP, OTA and /log never depend on those parts, so even a crash loop leaves the antenna
  * reachable for an OTA. Parts that are off get another try after RP_STABLE_S of uptime.
  */
@@ -13,7 +15,7 @@
 #include "reset_policy.h"
 
 /*
- * At boot, right after NVS is ready and before any part starts. parts: RP_PART_* this build has.
+ * At boot, before any part starts. parts: RP_PART_* this build has.
  * Logs one "reset:" line, plus a "safe mode:" line when a part stays off.
  */
 void reset_ctl_boot(uint8_t parts);

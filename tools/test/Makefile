@@ -26,11 +26,11 @@ nmea_fused_host_test: nmea_fused_host_test.c $(FUSION)/nmea_fused.c $(FUSION)/pr
 	$(CC) $(CFLAGS) -I$(FUSION)/private -o $@ nmea_fused_host_test.c $(FUSION)/nmea_fused.c -lm
 
 SUPERVISOR := ../../components/supervisor
-reset_policy_host_test: reset_policy_host_test.c $(SUPERVISOR)/reset_policy.c $(SUPERVISOR)/include/reset_policy.h
-	$(CC) $(CFLAGS) -I$(SUPERVISOR)/include -o $@ reset_policy_host_test.c $(SUPERVISOR)/reset_policy.c
+reset_policy_host_test: reset_policy_host_test.c $(SUPERVISOR)/reset_policy.c $(SUPERVISOR)/include/reset_policy.h $(SUPERVISOR)/rtc_seal.c $(SUPERVISOR)/include/rtc_seal.h
+	$(CC) $(CFLAGS) -I$(SUPERVISOR)/include -o $@ reset_policy_host_test.c $(SUPERVISOR)/reset_policy.c $(SUPERVISOR)/rtc_seal.c
 
-blackbox_host_test: blackbox_host_test.c $(SUPERVISOR)/bb_core.c $(SUPERVISOR)/include/bb_core.h
-	$(CC) $(CFLAGS) -I$(SUPERVISOR)/include -o $@ blackbox_host_test.c $(SUPERVISOR)/bb_core.c
+blackbox_host_test: blackbox_host_test.c $(SUPERVISOR)/bb_core.c $(SUPERVISOR)/include/bb_core.h $(SUPERVISOR)/rtc_seal.c
+	$(CC) $(CFLAGS) -I$(SUPERVISOR)/include -o $@ blackbox_host_test.c $(SUPERVISOR)/bb_core.c $(SUPERVISOR)/rtc_seal.c
 
 flash_count_host_test: flash_count_host_test.c $(SUPERVISOR)/include/flash_count_core.h
 	$(CC) $(CFLAGS) -I$(SUPERVISOR)/include -o $@ flash_count_host_test.c

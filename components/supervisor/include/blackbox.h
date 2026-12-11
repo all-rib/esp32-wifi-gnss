@@ -4,13 +4,13 @@
  * watching and read later over Wi-Fi (GET /blackbox) or in the boot log.
  *
  * - Every second a snapshot (temperature, heap, Wi-Fi, GNSS and IMU data age, clock) goes into a
- *   ring in RTC memory, which survives a crash, a watchdog reset, a brownout reset and a software
- *   restart. It does not survive a power cut, so the last snapshot also goes to flash once a
- *   minute (and right after an event).
+ *   ring in RTC memory, which survives a crash, a watchdog reset, a brownout reset, a software
+ *   restart and deep sleep. Nothing goes to flash: a power cut loses what the tablet has not kept.
  * - A crash leaves its cause, PC, backtrace and task in RTC memory (ESP-IDF's panic handler is
  *   wrapped). The task watchdog leaves the names of the tasks that stopped feeding it.
- * - At the next boot one record of how the previous boot ended goes to flash (the last
- *   BLACKBOX_RECORDS are kept) and to the log.
+ * - At the next boot one record of how the previous boot ended goes to the log and to a ring of
+ *   the last BB_RING records in RTC memory (bb_core.h), each with a revision and a "kept" flag for
+ *   the tablet (/keep, kind bb.record, docs/antenna-state-contract.md).
  *
  * Crash PCs belong to the image named in the record (its ELF SHA-256 prefix): decode them with
  * tools/blackbox.py and that image's ELF.
@@ -22,7 +22,6 @@
 
 #include "bb_core.h"
 
-#define BLACKBOX_RECORDS 10
 #define BLACKBOX_ROUTE "/blackbox"
 
 /* Where the snapshot reads the parts' state. Any pointer may be NULL (that part is not built). */
@@ -35,8 +34,8 @@ typedef struct {
 } blackbox_sources_t;
 
 /*
- * At boot, right after NVS (after reset_ctl_boot): records how the previous boot ended, logs it,
- * and starts this boot's RTC ring. Before any task that might crash.
+ * At boot, right after reset_ctl_boot: records how the previous boot ended, logs it, and starts
+ * this boot's RTC ring. Before any task that might crash.
  */
 void blackbox_boot(void);
 

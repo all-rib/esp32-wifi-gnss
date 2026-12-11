@@ -31,6 +31,9 @@ static void test_sizes(void)
 {
 	CHECK(sizeof(bb_snap_t) == 24);
 	CHECK(sizeof(bb_event_t) == 8);
+	CHECK(sizeof(bb_record_t) == 368); /* the bb.record payload of the contract */
+	CHECK(sizeof(bb_slot_t) == 384);
+	CHECK(sizeof(bb_ring_t) == 28 + BB_RING * 384);
 }
 
 static void test_gnss_silent_and_back(void)
@@ -266,6 +269,69 @@ static void test_json(void)
 	CHECK(k == 49 && small[49] == '\0' && small[50] == 'Z');
 }
 
+/* The RTC ring: power-on garbage, newest first, revisions, kept flags, drops, damage. */
+static void test_ring(void)
+{
+	static bb_ring_t g;
+	memset(&g, 0x5a, sizeof g); /* what a power-on leaves */
+	CHECK(!bb_ring_open(&g));
+	CHECK(g.hdr.count == 0 && g.hdr.boot == 0 && bb_ring_get(&g, 0) == NULL && bb_ring_pending(&g) == 0);
+	CHECK(bb_ring_new_boot(&g) == 1);
+	CHECK(bb_ring_open(&g)); /* a reset that keeps RTC memory: same ring */
+	CHECK(g.hdr.boot == 1);
+
+	/* six boots end: the ring keeps the last four, newest first */
+	for (uint32_t b = 1; b <= 6; b++) {
+		bb_record_t r;
+		memset(&r, 0, sizeof r);
+		r.boot = b;
+		r.reason = 3;
+		const bb_slot_t *s = bb_ring_push(&g, &r);
+		CHECK(s->rev == b && s->rec.seq == b && !s->kept && r.seq == b);
+		if (b == 2) {
+			CHECK(bb_ring_ack(&g, 2)); /* the tablet kept boot 2 before it was pushed out */
+		}
+		CHECK(bb_ring_new_boot(&g) == b + 1);
+	}
+	CHECK(g.hdr.count == BB_RING);
+	CHECK(g.hdr.dropped == 1); /* boot 1 went unkept; boot 2 had been kept */
+	for (unsigned i = 0; i < BB_RING; i++) {
+		const bb_slot_t *s = bb_ring_get(&g, i);
+		CHECK(s && s->rec.boot == 6 - i && s->rev == 6 - i);
+	}
+	CHECK(bb_ring_get(&g, BB_RING) == NULL);
+	CHECK(bb_ring_pending(&g) == 4);
+
+	/* acks: a known revision once, an old or unknown one is ignored */
+	CHECK(bb_ring_ack(&g, 5));
+	CHECK(bb_ring_ack(&g, 5)); /* a repeated ack is harmless */
+	CHECK(!bb_ring_ack(&g, 1));
+	CHECK(!bb_ring_ack(&g, 0));
+	CHECK(bb_ring_pending(&g) == 3 && bb_ring_get(&g, 1)->kept);
+	/* a kept record pushed out is not a drop */
+	bb_record_t r7;
+	memset(&r7, 0, sizeof r7);
+	CHECK(bb_ring_ack(&g, 3));
+	bb_ring_push(&g, &r7);
+	CHECK(g.hdr.dropped == 1 && bb_ring_get(&g, 0)->rev == 7);
+
+	/* JSON of a ring record carries rev and kept */
+	char buf[2048];
+	bb_json_slot(buf, sizeof buf, bb_ring_get(&g, 2));
+	CHECK(json_ok(buf));
+	CHECK(strstr(buf, "\"rev\":5,\"kept\":true}"));
+	bb_json_slot(buf, sizeof buf, bb_ring_get(&g, 0));
+	CHECK(json_ok(buf) && strstr(buf, "\"source\":\"none\",\"rev\":7,\"kept\":false}"));
+
+	/* a damaged record is skipped, the rest stay */
+	((uint8_t *)&g.slot[(g.hdr.head + BB_RING - 2) % BB_RING].rec)[10] ^= 1;
+	CHECK(bb_ring_get(&g, 1) == NULL && bb_ring_get(&g, 0) && bb_ring_get(&g, 2));
+	CHECK(bb_ring_open(&g));
+	/* a damaged header empties the ring */
+	g.hdr.dropped ^= 0x100;
+	CHECK(!bb_ring_open(&g) && g.hdr.count == 0 && g.hdr.dropped == 0);
+}
+
 static void test_event_text(void)
 {
 	char buf[64];
@@ -285,6 +351,7 @@ int main(void)
 	test_summary();
 	test_json();
 	test_event_text();
+	test_ring();
 	if (s_fail) {
 		fprintf(stderr, "blackbox_host_test: %d failed\n", s_fail);
 		return 1;
