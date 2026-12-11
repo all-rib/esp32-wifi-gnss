@@ -12,7 +12,6 @@
 #include "driver/rtc_io.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
-#include "nvs.h"
 #include "app_version.h"
 #include "generic_task.h"
 #include "gnss.h"
@@ -98,13 +97,9 @@ void power_save_init(void)
     rtc_gpio_deinit(MOTION_PIN);
     gpio_set_direction(MOTION_PIN, GPIO_MODE_INPUT);
     gpio_set_pull_mode(MOTION_PIN, GPIO_PULLDOWN_ONLY);
-    nvs_handle_t h;
-    uint8_t hold = 0;
-    if (nvs_open("power", NVS_READONLY, &h) == ESP_OK) {
-        nvs_get_u8(h, "hold_client", &hold);
-        nvs_close(h);
-    }
-    s_hold_client = hold != 0;
+#if CONFIG_POWER_HOLD_CLIENT
+    s_hold_client = true; /* Kconfig only: nothing is read from flash */
+#endif
     ESP_LOGI(TAG, "REST at 300 s, sleep at 1200 s without motion; wake GPIO32; boot=%s",
              (esp_sleep_get_wakeup_causes() & (1u << ESP_SLEEP_WAKEUP_EXT0)) != 0 ? "motion" : "normal");
 #endif

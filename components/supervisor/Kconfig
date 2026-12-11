@@ -18,6 +18,15 @@ menu "Supervisor and bench tests"
             Use 48 mg and sustained windows to reject short stationary bench transients.
             This is independent of navigation standstill; validate on the tractor.
 
+    config POWER_HOLD_CLIENT
+        bool "A connected /stream client keeps the antenna awake"
+        depends on POWER_SAVE
+        default n
+        help
+            Off: only motion decides REST and deep sleep; stream clients do not delay them.
+            On: while a /stream client is connected the idle timer does not run. This was
+            the NVS key power/hold_client before the no-flash rule (nothing ever wrote it).
+
     config SUPERVISOR_STABLE_S
         int "Seconds of uptime that make a boot stable"
         range 60 3600

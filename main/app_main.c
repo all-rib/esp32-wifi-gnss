@@ -15,7 +15,6 @@
 #include "esp_mac.h"
 #include "esp_log.h"
 #include "esp_system.h"
-#include "nvs_flash.h"
 #include "sdkconfig.h"
 
 #include "app_version.h"
@@ -55,23 +54,6 @@ static void start_parts(uint8_t parts)
 	} else if (parts & RP_PART_IMU) {
 		ESP_ERROR_CHECK(gnss_start_fusion());
 	}
-}
-
-static void init_nvs(void)
-{
-	esp_err_t err = nvs_flash_init();
-
-	/*
-	 * These errors require rebuilding NVS after a partition-table or ESP-IDF
-	 * change. Recovery clears the saved BeiDou choice, so the firmware default
-	 * applies until an operator saves a new choice.
-	 */
-	if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-		ESP_ERROR_CHECK(nvs_flash_erase());
-		err = nvs_flash_init();
-	}
-
-	ESP_ERROR_CHECK(err);
 }
 
 /*
@@ -147,23 +129,26 @@ void app_main(void)
 	ESP_ERROR_CHECK(log_stream_stack_init());
 
 	/*
-	 * Right after the log hook, before NVS, Wi-Fi and GNSS: a newly booted OTA
+	 * Right after the log hook, before Wi-Fi and GNSS: a newly booted OTA
 	 * image starts its rollback timer here, so an image that hangs in any later
 	 * init still reboots back into the previous one.
 	 */
 	ESP_ERROR_CHECK(ota_update_stack_init());
 
-	init_nvs();
-
 	/*
-	 * Right after NVS, before any part starts: after a crash loop the reset
-	 * controller keeps the GNSS and/or fusion off, so the AP, HTTP, OTA and
-	 * /log below stay reachable whatever those parts do.
+	 * No NVS: the flash holds only firmware and OTA state. What must outlive a
+	 * reset is in RTC memory (reset record, black box, GNSS set, IMU mount);
+	 * the tablet keeps what must outlive a power-on.
+	 *
+	 * Before any part starts: after a crash loop the reset controller keeps
+	 * the GNSS and/or fusion off, so the AP, HTTP, OTA and /log below stay
+	 * reachable whatever those parts do.
 	 */
 	reset_ctl_boot(APP_PARTS);
 	reset_ctl_set_starter(start_parts);
-	/* Right after: how the last boot ended (crash, watchdog, brownout, power cut) and the
-	 * antenna's state just before, to the log and to flash; then this boot's recording starts. */
+	/* Right after: how the last boot ended (crash, watchdog, brownout, restart, deep sleep) and
+	 * the antenna's state just before, to the log and to RTC memory; then this boot's recording
+	 * starts. */
 	blackbox_boot();
 	blackbox_set_sources(&BLACKBOX_SOURCES);
 	power_save_init();
