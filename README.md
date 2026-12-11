@@ -91,7 +91,7 @@ steady-state UART reader and the M10 configuration task.
 The ESP publishes the lowest-HDOP pair of every **N consecutive** GGA/RMC
 pairs, N being the **filtering index** (`ESP-FILTERING_INDEX`, 1..20). The
 tablet sets it at runtime through `/gnss/settings`, like the u-blox keys; it
-is stored with the set in NVS and never touches the module.
+is kept with the set (RAM and RTC memory) and never touches the module.
 `GNSS_SELECTION_PAIRS` (3) is only the default. `/stream` runs at the module's
 navigation rate / N: 10 Hz with N = 3 → ~3.3 Hz, with N = 5 → 2 Hz, while the
 module keeps computing at its full rate. Groups are counted in
@@ -118,10 +118,11 @@ client cannot consume data that another client still needs.
 `components/gnss/gnss_m10.c` is the **catalog** of the 37 u-blox M10 keys this firmware
 may read and write: key ID, size, u-blox name, allowed values and a firmware
 default. The **desired values belong to the tablet** (see "GNSS settings sync"
-below). The device stores the last set the tablet applied in NVS (`gnss` /
-`settings`, key-ID/value pairs) and reapplies it at every boot, so the module
-is configured before a tablet connects. Until a tablet has sent a set, the
-firmware defaults apply: 115200 baud, 10 Hz, GPS, Galileo, QZSS and BeiDou B1C,
+below). The device keeps the last set the tablet applied in RAM, plus a sealed
+copy in RTC memory (key-ID/value pairs; never in flash), and reapplies it at
+every boot that kept RTC memory (deep sleep, crash, restart, OTA), so the
+module is configured before a tablet connects. After a power-on, and until a
+tablet has sent a set, the firmware defaults apply: 115200 baud, 10 Hz, GPS, Galileo, QZSS and BeiDou B1C,
 with GLONASS, SBAS and unused output messages off.
 
 Every pass reads the module's RAM, writes only the keys that differ (output
@@ -167,11 +168,11 @@ curl --data-binary 'reset' http://192.168.4.1/gnss/settings
 ```
 
 Every line is validated before anything is applied (`400` names the first bad
-line). The values are merged into the stored set, saved in NVS, applied, and
-the response carries the read-back in the GET format: `200` when every posted
-key reads back equal, `503` when the set was saved but the module did not
-confirm, `409` during another pass. `reset` erases the stored set so the
-firmware defaults apply again.
+line). The values are merged into the kept set (RAM and RTC memory, never
+flash), applied, and the response carries the read-back in the GET format:
+`200` when every posted key reads back equal, `503` when the set was kept but
+the module did not confirm, `409` during another pass. `reset` forgets the
+kept set so the firmware defaults apply again.
 
 | Keys | Allowed values |
 | --- | --- |
@@ -213,7 +214,7 @@ selection; HTTP mocks are excluded. The first 10 seconds include the initial
 zero history. It remains zero without valid fixes, even if the receiver emits
 NMEA at 10 Hz. `module` is `ok`, `configuring`, or `not_responding`.
 
-Save the BeiDou choice in the ESP's NVS and apply it to the module:
+Set the BeiDou choice in the ESP's kept set and apply it to the module:
 
 ```sh
 curl --data-binary 'beidou=0' http://192.168.4.1/gnss/config
@@ -378,7 +379,7 @@ curl -X POST http://192.168.4.1/flash/confirm
 If confirmation does not arrive, the ESP32 reboots and ESP-IDF's bootloader
 rolls back to the previous working image.
 
-The confirmation timer starts first thing in `app_main`, before NVS, Wi-Fi and
+The confirmation timer starts first thing in `app_main`, before Wi-Fi and
 GNSS init, so an image that hangs in any of them still rolls back. While an
 image is unconfirmed, the task watchdog resets the chip instead of only
 printing a warning, which also covers an image that hangs a core and with it
