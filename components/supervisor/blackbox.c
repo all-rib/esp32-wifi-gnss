@@ -24,6 +24,7 @@
 #include "xtensa/corebits.h"
 #include "xtensa_context.h"
 
+#include "flash_count.h"
 #include "reset_ctl.h"
 
 #define NVS_NS "bbox"
@@ -541,14 +542,21 @@ static esp_err_t blackbox_get(httpd_req_t *req)
 
 	nvs_stats_t st = { 0 };
 	nvs_get_stats(NULL, &st);
+	flash_count_t fc;
+	flash_count_get(&fc);
 	httpd_resp_set_type(req, "application/json");
 	esp_err_t err;
 	int n = snprintf(buf, JSON_BUF,
 			 "{\"boot\":%u,\"boot_after\":\"%s\",\"meaning\":\"%s\",\"elf\":\"%s\",\"uptime_s\":%u,"
-			 "\"nvs_entries_used\":%u,\"nvs_entries_free\":%u,\"now\":",
+			 "\"nvs_entries_used\":%u,\"nvs_entries_free\":%u,\"flash_writes\":%lu,\"flash_writes_ota\":%lu,"
+			 "\"flash_last\":",
 			 (unsigned)s_boot, bb_reason_name(s_reason), bb_reason_text(s_reason), elf,
 			 (unsigned)(esp_timer_get_time() / 1000000), (unsigned)st.used_entries,
-			 (unsigned)st.free_entries);
+			 (unsigned)st.free_entries, (unsigned long)fc.writes, (unsigned long)fc.writes_ota);
+	n += fc.writes ? snprintf(buf + n, JSON_BUF - n, "{\"op\":\"%s\",\"addr\":\"0x%06lx\",\"len\":%lu},\"now\":",
+				  fc.last_op == 'e' ? "erase" : "write", (unsigned long)fc.last_addr,
+				  (unsigned long)fc.last_len)
+			 : snprintf(buf + n, JSON_BUF - n, "null,\"now\":");
 	err = send(req, buf, (size_t)n);
 	if (err == ESP_OK) {
 		const size_t len = have_now ? bb_json_snap(buf, JSON_BUF, &now) : (size_t)snprintf(buf, JSON_BUF, "null");

@@ -5,13 +5,14 @@ CFLAGS ?= -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined
 GNSS := ../../components/gnss
 SRC := gnss_m10_host_test.c $(GNSS)/ubx.c $(GNSS)/gnss_m10.c $(GNSS)/gnss_config_text.c
 
-test: gnss_m10_host_test stream_pacing_host_test nmea_fused_host_test reset_policy_host_test blackbox_host_test mpu_variant_host_test
+test: gnss_m10_host_test stream_pacing_host_test nmea_fused_host_test reset_policy_host_test blackbox_host_test mpu_variant_host_test flash_count_host_test
 	./gnss_m10_host_test
 	./stream_pacing_host_test
 	./nmea_fused_host_test
 	./reset_policy_host_test
 	./blackbox_host_test
 	./mpu_variant_host_test
+	./flash_count_host_test
 	CC="$(CC)" CFLAGS="$(CFLAGS)" python3 gnss_pipeline_host_test.py
 
 gnss_m10_host_test: $(SRC) $(GNSS)/include/ubx.h $(GNSS)/include/gnss_m10.h $(GNSS)/include/gnss_config_text.h
@@ -31,11 +32,14 @@ reset_policy_host_test: reset_policy_host_test.c $(SUPERVISOR)/reset_policy.c $(
 blackbox_host_test: blackbox_host_test.c $(SUPERVISOR)/bb_core.c $(SUPERVISOR)/include/bb_core.h
 	$(CC) $(CFLAGS) -I$(SUPERVISOR)/include -o $@ blackbox_host_test.c $(SUPERVISOR)/bb_core.c
 
+flash_count_host_test: flash_count_host_test.c $(SUPERVISOR)/include/flash_count_core.h
+	$(CC) $(CFLAGS) -I$(SUPERVISOR)/include -o $@ flash_count_host_test.c
+
 MPU := ../../components/mpu6050
 mpu_variant_host_test: mpu_variant_host_test.c $(MPU)/mpu6050.c $(MPU)/include/mpu6050.h
 	$(CC) $(CFLAGS) -Istubs -I$(MPU)/include -o $@ mpu_variant_host_test.c $(MPU)/mpu6050.c
 
 clean:
-	rm -f gnss_m10_host_test stream_pacing_host_test nmea_fused_host_test reset_policy_host_test blackbox_host_test mpu_variant_host_test
+	rm -f gnss_m10_host_test stream_pacing_host_test nmea_fused_host_test reset_policy_host_test blackbox_host_test mpu_variant_host_test flash_count_host_test
 
 .PHONY: test clean

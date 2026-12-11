@@ -20,6 +20,7 @@
 
 #include "app_version.h"
 #include "blackbox.h"
+#include "flash_count.h"
 #include "generic_task.h"
 #include "gnss.h"
 #if CONFIG_GNSS_FUSION
@@ -131,6 +132,12 @@ static const blackbox_sources_t BLACKBOX_SOURCES = {
 
 void app_main(void)
 {
+	/*
+	 * Before anything can write the flash: the write counter learns which ranges an OTA update
+	 * may write (flash_count.h). It only reads the partition table and logs one line.
+	 */
+	flash_count_init();
+
 	/*
 	 * Install the log capture hook before anything else logs. It only swaps a
 	 * function pointer, so it has no init-order dependency, and capturing from

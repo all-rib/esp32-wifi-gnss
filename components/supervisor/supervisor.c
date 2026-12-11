@@ -9,6 +9,7 @@
 #include "freertos/task.h"
 
 #include "blackbox.h"
+#include "flash_count.h"
 #include "reset_ctl.h"
 #include "test_hooks.h"
 
@@ -60,6 +61,7 @@ static void supervisor_task(void *arg)
 		const uint32_t uptime_s = (uint32_t)(esp_timer_get_time() / 1000000);
 		reset_ctl_tick(uptime_s);
 		blackbox_tick(uptime_s);
+		flash_count_tick(uptime_s);
 		if (s_power_tick) {
 			s_power_tick(uptime_s);
 		}
