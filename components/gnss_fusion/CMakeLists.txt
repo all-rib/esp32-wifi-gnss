@@ -1,7 +1,7 @@
 if(CONFIG_GNSS_FUSION)
-    set(srcs "gnss_fusion.c" "nmea_fused.c")
+    set(srcs "gnss_fusion.c" "nmea_fused.c" "fusion_tuning.c" "fusion_settings.c")
 else()
-    set(srcs "")
+    set(srcs "fusion_settings.c")
 endif()
 idf_component_register(SRCS ${srcs}
                     INCLUDE_DIRS "include"

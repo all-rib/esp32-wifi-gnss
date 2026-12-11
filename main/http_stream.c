@@ -42,6 +42,7 @@
 #include "gnss.h"
 #include "http_stream.h"
 #include "http_util.h"
+#include "fusion_http.h"
 #include "log_stream.h"
 #include "ota_update.h"
 #include "stream_pacing.h"
@@ -947,9 +948,9 @@ esp_err_t http_stream_stack_init(void)
 	 * this with the next route, or ESP_ERROR_CHECK trips at boot.
 	 */
 #if CONFIG_POWER_TEST_HOOKS
-	config.max_uri_handlers = 20; /* plus POST /test (bench test builds only) */
+	config.max_uri_handlers = 23; /* plus POST /test (bench test builds only) */
 #else
-	config.max_uri_handlers = 19;
+	config.max_uri_handlers = 22; /* includes the three fusion handlers */
 #endif
 	config.max_open_sockets = CONFIG_STREAM_MAX_HTTP_CLIENTS + 4;
 
@@ -967,6 +968,7 @@ esp_err_t http_stream_stack_init(void)
 	ESP_ERROR_CHECK(httpd_register_uri_handler(server, &gnss_settings_get_uri));
 	ESP_ERROR_CHECK(httpd_register_uri_handler(server, &gnss_settings_post_uri));
 	ESP_ERROR_CHECK(httpd_register_uri_handler(server, &gnss_sats_get_uri));
+	ESP_ERROR_CHECK(fusion_http_register(server));
 	ESP_ERROR_CHECK(httpd_register_err_handler(server, HTTPD_404_NOT_FOUND, http_not_found_handler));
 	ESP_ERROR_CHECK(ota_update_register_http_handlers(server));
 	ESP_ERROR_CHECK(log_stream_register_http_handlers(server));

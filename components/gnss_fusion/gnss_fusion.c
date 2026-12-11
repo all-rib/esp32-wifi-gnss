@@ -135,6 +135,50 @@ static portMUX_TYPE s_utc_lock = portMUX_INITIALIZER_UNLOCKED;
 static uint32_t s_utc, s_utc_at_s; /* last valid NAV-PVT UTC (Unix s) and the uptime it arrived */
 static int64_t s_busy_us, s_busy_max_us;
 
+#define SETTINGS_RTC_MAGIC 0x46535431u /* FST1; change with the catalog/layout */
+typedef struct {
+    uint32_t magic;
+    fusion_params_t params;
+    uint32_t raw;
+    uint32_t crc;
+} settings_rtc_t;
+RTC_SEAL_LAYOUT(settings_rtc_t);
+static RTC_NOINIT_ATTR settings_rtc_t s_settings_rtc;
+static fusion_params_t s_params;
+static bool s_params_ready, s_force_raw, s_mount_restored;
+static portMUX_TYPE s_api_lock = portMUX_INITIALIZER_UNLOCKED;
+static gnss_fusion_status_t s_status;
+static SemaphoreHandle_t s_control_gate, s_control_done;
+enum { CONTROL_IDLE, CONTROL_QUEUED, CONTROL_RUNNING, CONTROL_DONE };
+static int s_control_state;
+static fusion_settings_request_t s_control_request;
+static esp_err_t s_control_result;
+static int64_t s_sample_us;
+static uint32_t s_accepted_base, s_rejected_base, s_manual_recoveries;
+static int64_t s_peak_busy_us;
+static fusion_out_t s_output;
+static bool s_output_valid;
+static void status_publish(void);
+void fusion_tuning_apply(fusion_t *f, const fusion_params_t *params);
+
+static void count_filter_before_reset(void)
+{
+    const kf_sensor_stats_t *gs = &s_f->kf.stats[s_f->ig];
+    s_accepted_base += gs->accepted + gs->forced;
+    s_rejected_base += gs->rejected;
+}
+
+static void runtime_init(fusion_t *f, const float *rows)
+{
+    fusion_init(f, NULL, 1);
+    fusion_tuning_apply(f, &s_params);
+    if (rows) fusion_set_mount(f, rows);
+    memset(&s_fill, 0, sizeof s_fill);
+    memset(s_epochs, 0, sizeof s_epochs);
+    s_last_mode = -1;
+    s_output_valid = false;
+}
+
 static double now_s(void)
 {
 	return (double)esp_timer_get_time() / 1e6;
@@ -242,6 +286,7 @@ static void imu_poll(bool late)
 	fusion_imu(s_f, t, a, g, 0);
 	s_samples++;
 	s_samples_total++;
+    s_sample_us = esp_timer_get_time();
 	xSemaphoreGive(s_lock);
 	profile_maybe_store(&s); /* may pause the chip ~35 ms: outside the lock */
 	xSemaphoreTake(s_lock, portMAX_DELAY);
@@ -364,6 +409,7 @@ static void imu_poll(bool late)
             motion_sample(a, true);
             s_samples++;
             s_samples_total++;
+    s_sample_us = esp_timer_get_time();
         } else s_faults++;
         return;
     }
@@ -386,6 +432,7 @@ static void imu_poll(bool late)
         }
 		s_samples++;
 		s_samples_total++;
+    s_sample_us = esp_timer_get_time();
 	}
 }
 
@@ -426,6 +473,7 @@ static bool mount_load(float rows[9])
 /* The filter's mount converged (rows), or the health monitor dropped it (NULL). */
 static void mount_keep(const float rows[9])
 {
+    s_mount_restored = false;
 	if (rows) {
 		s_mount.known = 1;
 		s_mount.keep = MOUNT_KEEP_WAIT;
@@ -503,6 +551,10 @@ static void handle_pvt(const pvt_msg_t *m)
 		s_epochs[s_epoch_i].t = t_rx - s_f->cfg.gnss_latency;
 		s_epoch_i = (s_epoch_i + 1) % EPOCHS;
 	}
+	if (s_f->restart_pending) {
+        count_filter_before_reset();
+        s_output_valid = false;
+    }
 	fusion_gnss(s_f, t_rx, b[20], rd_i32(b + 28) * 1e-7, rd_i32(b + 24) * 1e-7, rd_i32(b + 48) / 1e3f,
 		    rd_i32(b + 52) / 1e3f, rd_i32(b + 56) / 1e3f, rd_u32(b + 40) / 1e3f, rd_u32(b + 68) / 1e3f);
 }
@@ -531,8 +583,8 @@ static void power_service(void)
     if (err == ESP_OK && target == FUSION_POWER_ACTIVE) {
         float rows[9];
         const bool mounted = mount_load(rows);
-        fusion_init(s_f, NULL, 1);
-        if (mounted) fusion_set_mount(s_f, rows);
+        count_filter_before_reset();
+        runtime_init(s_f, mounted ? rows : NULL);
         memset(&s_fill, 0, sizeof s_fill);
         memset(s_epochs, 0, sizeof s_epochs);
         s_last_mode = -1;
@@ -554,6 +606,161 @@ static void power_service(void)
 }
 
 /* --- task ------------------------------------------------------------------------------------- */
+
+static void status_publish(void)
+{
+    const int64_t now = esp_timer_get_time();
+    static int64_t rate_at;
+    static uint32_t rate_samples;
+    static float rate;
+    if (rate_at && now > rate_at)
+        rate = (float)((double)(s_samples_total - rate_samples) * 1e6 / (now - rate_at));
+    rate_at = now;
+    rate_samples = s_samples_total;
+    const kf_sensor_stats_t *gs = &s_f->kf.stats[s_f->ig];
+    gnss_fusion_status_t st = {
+        .available = true, .metrics_valid = s_output_valid, .force_raw = s_force_raw,
+        .imu = IMU_NAME, .mode = s_force_raw || s_power_paused ? "raw" : health_name(s_f->mode),
+        .mount = s_f->mount_ok ? (s_mount_restored ? "restored" : "learned") : "learning",
+        .addr = s_imu.addr, .at_us = now, .sample_us = s_sample_us,
+        .samples = s_samples_total, .overruns = s_imu.overruns, .i2c_errors = s_imu.i2c_errors,
+        .recoveries = s_imu.bus_resets + s_manual_recoveries, .rate_hz = rate, .temp_c10 = s_temp_c10,
+        .running = !s_power_paused && s_f->started && s_f->kf.running,
+        .accepted = s_accepted_base + gs->accepted + gs->forced,
+        .rejected = s_rejected_base + gs->rejected, .rejects_in_row = gs->consecutive_rejects,
+        .nis = s_f->health.nis_avg, .sigma_pos = s_output.sigma_pos,
+        .sigma_hdg = s_output.sigma_hdg_deg, .still = s_f->is_still,
+        .mount_windows = s_f->me.n, .busy_max_ms = s_peak_busy_us / 1000.0f,
+    };
+#if CONFIG_GNSS_FUSION_IMU_MPU6050
+    st.who_am_i = s_imu.who_am_i;
+    st.stalls = s_imu.fifo_stalls;
+    if (st.who_am_i == MPU6500_WHO_AM_I) st.imu = "mpu6500";
+#else
+    st.who_am_i = s_imu.chip_id;
+#endif
+    if (s_output_valid) {
+        const int a = kf_aug(&s_f->kf, s_f->ii);
+        st.bias_w = s_output.x[a] * (180.0f / 3.14159265358979323846f);
+        st.bias_f = s_output.x[a + 1];
+    }
+    if (s_f->mount_ok) {
+        const float *r = s_f->imu.mount;
+        const float deg = 180.0f / 3.14159265358979323846f;
+        st.ypr[0] = atan2f(r[1], r[0]) * deg;
+        st.ypr[1] = asinf(fmaxf(-1, fminf(1, -r[2]))) * deg;
+        st.ypr[2] = atan2f(r[5], r[8]) * deg;
+    }
+    taskENTER_CRITICAL(&s_api_lock);
+    s_status = st;
+    taskEXIT_CRITICAL(&s_api_lock);
+}
+
+/* One outstanding control transaction, owned by this task; no HTTP task touches I2C. */
+static void control_service(void)
+{
+    taskENTER_CRITICAL(&s_api_lock);
+    if (s_control_state != CONTROL_QUEUED) {
+        taskEXIT_CRITICAL(&s_api_lock);
+        return;
+    }
+    s_control_state = CONTROL_RUNNING;
+    const fusion_settings_request_t q = s_control_request;
+    taskEXIT_CRITICAL(&s_api_lock);
+
+    esp_err_t result = ESP_OK;
+    if (s_power_paused) result = ESP_ERR_INVALID_STATE;
+    if (result == ESP_OK && q.command == FC_IMU_REINIT) {
+        result = imu_probe();
+        if (result == ESP_OK) s_manual_recoveries++;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (result == ESP_OK) {
+        const bool restart = q.command == FC_SETTINGS || q.command == FC_FILTER_RESTART ||
+                             q.command == FC_MOUNT_RELEARN || q.command == FC_IMU_REINIT;
+        taskENTER_CRITICAL(&s_api_lock);
+        if (q.command == FC_SETTINGS) fusion_params_merge(&s_params, &q);
+        if (q.command == FC_RAW_ON) s_force_raw = true;
+        if (q.command == FC_RAW_OFF) s_force_raw = false;
+        taskEXIT_CRITICAL(&s_api_lock);
+        s_settings_rtc.params = s_params;
+        s_settings_rtc.raw = s_force_raw;
+        rtc_seal(&s_settings_rtc, sizeof s_settings_rtc, SETTINGS_RTC_MAGIC);
+        if (q.command == FC_MOUNT_RELEARN) mount_keep(NULL);
+        if (restart) {
+            float rows[9];
+            const bool mounted = mount_load(rows);
+            count_filter_before_reset();
+            runtime_init(s_f, mounted ? rows : NULL);
+            xQueueReset(s_pvt_q);
+            /* A publisher may already be waiting for a pair from before this reset. */
+            s_req.ok = false;
+            s_req.done = true;
+            xSemaphoreGive(s_req_done);
+        }
+    } else if (q.command == FC_IMU_REINIT) {
+        s_f->imu_fault = 1; /* unsuccessful discovery must never look like a healthy filter */
+    }
+    xSemaphoreGive(s_lock);
+    status_publish();
+    taskENTER_CRITICAL(&s_api_lock);
+    s_control_result = result;
+    s_control_state = CONTROL_DONE;
+    taskEXIT_CRITICAL(&s_api_lock);
+    xSemaphoreGive(s_control_done);
+}
+
+void gnss_fusion_settings_get(fusion_params_t *out, bool *active, bool *raw)
+{
+    taskENTER_CRITICAL(&s_api_lock);
+    const bool ready = s_params_ready;
+    if (ready) *out = s_params;
+    *raw = ready && s_force_raw;
+    *active = s_active;
+    taskEXIT_CRITICAL(&s_api_lock);
+    if (!ready) fusion_params_defaults(out);
+}
+
+void gnss_fusion_status_get(gnss_fusion_status_t *out)
+{
+    taskENTER_CRITICAL(&s_api_lock);
+    *out = s_status;
+    taskEXIT_CRITICAL(&s_api_lock);
+}
+
+esp_err_t gnss_fusion_control(const fusion_settings_request_t *q, uint32_t wait_ms)
+{
+    if (!s_control_gate || !s_task || !s_active || !s_f) return ESP_ERR_INVALID_STATE;
+    if (xSemaphoreTake(s_control_gate, 0) != pdTRUE) return ESP_ERR_INVALID_STATE;
+    xSemaphoreTake(s_control_done, 0);
+    taskENTER_CRITICAL(&s_api_lock);
+    if (s_control_state == CONTROL_RUNNING || s_control_state == CONTROL_QUEUED) {
+        taskEXIT_CRITICAL(&s_api_lock);
+        xSemaphoreGive(s_control_gate);
+        return ESP_ERR_INVALID_STATE;
+    }
+    /* Completion state, not the semaphore alone, identifies this transaction. */
+    s_control_request = *q;
+    s_control_state = CONTROL_QUEUED;
+    taskEXIT_CRITICAL(&s_api_lock);
+    xTaskNotifyGive(s_task);
+    const TickType_t start = xTaskGetTickCount(), budget = pdMS_TO_TICKS(wait_ms);
+    esp_err_t result = ESP_ERR_TIMEOUT;
+    for (;;) {
+        const TickType_t elapsed = xTaskGetTickCount() - start;
+        if (elapsed < budget) xSemaphoreTake(s_control_done, budget - elapsed);
+        taskENTER_CRITICAL(&s_api_lock);
+        const bool done = s_control_state == CONTROL_DONE;
+        const bool expired = xTaskGetTickCount() - start >= budget;
+        if (done) result = s_control_result;
+        else if (expired && s_control_state == CONTROL_QUEUED) s_control_state = CONTROL_IDLE;
+        taskEXIT_CRITICAL(&s_api_lock);
+        if (done || expired) break;
+    }
+    /* If already running, the owner finishes it. Another caller sees busy until then. */
+    xSemaphoreGive(s_control_gate);
+    return result;
+}
 
 /* The publisher's pair, rewritten if the health monitor says so (caller holds s_lock). */
 static void serve_rewrite(void)
@@ -577,13 +784,15 @@ static void serve_rewrite(void)
 	if (s_f->started && t < s_f->kf.t) {
 		t = s_f->kf.t;
 	}
-	fusion_out_t o;
+	fusion_out_t o = {0};
 	const health_mode_t mode = fusion_output(s_f, t, &o);
+    s_output = o;
+    s_output_valid = s_f->started;
 	if ((int)mode != s_last_mode) {
 		ESP_LOGI(TAG, "mode %s", health_name(mode));
 		s_last_mode = (int)mode;
 	}
-	if (mode == HEALTH_FUSED || mode == HEALTH_ESTIMATED) {
+	if (!s_force_raw && (mode == HEALTH_FUSED || mode == HEALTH_ESTIMATED)) {
 		q->ok = nmea_fused_pair(q->gga, &q->gga_len, q->rmc, &q->rmc_len, q->cap, o.lat, o.lon, o.speed,
 					o.course_deg, mode == HEALTH_ESTIMATED, &s_fill);
 		s_rewrites += q->ok;
@@ -622,10 +831,8 @@ static void fusion_task(void *arg)
 	}
 	float rows[9];
 	const bool have_mount = mount_load(rows);
-	fusion_init(f, NULL, 1);
-	if (have_mount) {
-		fusion_set_mount(f, rows);
-	}
+	runtime_init(f, have_mount ? rows : NULL);
+    s_mount_restored = have_mount;
 	xSemaphoreTake(s_lock, portMAX_DELAY);
 	s_f = f;
 	xSemaphoreGive(s_lock);
@@ -633,6 +840,7 @@ static void fusion_task(void *arg)
 		 have_mount ? "from RTC memory" : "not known yet (found while driving)", (unsigned)sizeof *f,
 		 (unsigned)esp_get_free_heap_size());
 	s_active = true;
+    status_publish();
 	if (s_imu_found) {
 		s_imu_found();
 	}
@@ -653,6 +861,8 @@ static void fusion_task(void *arg)
 		const TickType_t tick = xTaskGetTickCount();
         ulTaskNotifyTake(pdTRUE, (int32_t)(next - tick) > 0 ? next - tick : 0);
         power_service();
+        control_service();
+        if (esp_timer_get_time() - s_status.at_us >= 1000000) status_publish();
         taskENTER_CRITICAL(&s_power_lock);
         const bool armed = s_power.mode == FUSION_POWER_ARMED;
         taskEXIT_CRITICAL(&s_power_lock);
@@ -688,6 +898,7 @@ static void fusion_task(void *arg)
 		const int64_t busy = esp_timer_get_time() - t0;
 		s_busy_us += busy;
 		s_busy_max_us = busy > s_busy_max_us ? busy : s_busy_max_us;
+        if (busy > s_peak_busy_us) s_peak_busy_us = busy;
 		s_steps++;
 
 		const double t = now_s();
@@ -735,6 +946,23 @@ static void fusion_task(void *arg)
 
 esp_err_t gnss_fusion_start(void (*imu_found)(void))
 {
+    if (!s_params_ready) {
+        if (!rtc_sealed(&s_settings_rtc, sizeof s_settings_rtc, SETTINGS_RTC_MAGIC) ||
+            !fusion_params_valid(&s_settings_rtc.params) || s_settings_rtc.raw > 1 ||
+            esp_reset_reason() == ESP_RST_POWERON) {
+            memset(&s_settings_rtc, 0, sizeof s_settings_rtc);
+            fusion_params_defaults(&s_settings_rtc.params);
+            rtc_seal(&s_settings_rtc, sizeof s_settings_rtc, SETTINGS_RTC_MAGIC);
+        }
+        taskENTER_CRITICAL(&s_api_lock);
+        s_params = s_settings_rtc.params;
+        s_force_raw = s_settings_rtc.raw != 0;
+        s_params_ready = true;
+        taskEXIT_CRITICAL(&s_api_lock);
+        s_control_gate = xSemaphoreCreateMutex();
+        s_control_done = xSemaphoreCreateBinary();
+        if (!s_control_gate || !s_control_done) return ESP_ERR_NO_MEM;
+    }
 	if (!reset_ctl_part_on(RP_PART_IMU)) {
 		ESP_LOGE(TAG, "safe mode: fusion off after a crash loop; /stream is the receiver's NMEA");
 		return ESP_OK; /* as if no IMU were there; the reset controller retries it */

@@ -38,14 +38,20 @@ static void reset(fusion_t *f)
 {
 	const fusion_cfg_t cfg = f->cfg;
 	const imu_cfg_t imu = f->imu;
+	const car_model_cfg_t car = f->car;
+	const gnss_pvt_cfg_t gnss = f->gnss;
+	const health_cfg_t health = f->health.cfg;
+	const mount_est_cfg_t mount = f->me.cfg;
 	const int imu_present = f->imu_present, imu_block = f->imu_block;
 	memset(f, 0, sizeof *f);
 	f->cfg = cfg;
 	f->imu = imu;
 	f->imu_present = imu_present;
 	f->imu_block = imu_block;
-	f->car = car_model_defaults();
-	f->gnss = gnss_pvt_defaults();
+	f->car = car;
+	f->gnss = gnss;
+	f->gnss.has_origin = 0;
+	f->gnss.lat0_deg = f->gnss.lon0_deg = 0;
 	f->model = car_model(&f->car);
 	f->s_gnss = gnss_pvt_sensor(&f->gnss);
 	f->s_imu = imu_sensor(&f->imu);
@@ -54,8 +60,8 @@ static void reset(fusion_t *f)
 	f->g_t = -1e9;
 	f->g_used_t = -1e9;
 	f->g_seen_t = -1e9;
-	mount_est_init(&f->me, NULL);
-	health_init(&f->health, NULL);
+	mount_est_init(&f->me, &mount);
+	health_init(&f->health, &health);
 	kf_init(&f->kf, &f->model, f->cfg.lag, 0.01f);
 	f->ig = kf_add_sensor(&f->kf, &f->s_gnss);
 	f->ii = kf_add_sensor(&f->kf, &f->s_imu);
@@ -67,6 +73,10 @@ void fusion_init(fusion_t *f, const fusion_cfg_t *cfg, int imu_present)
 	memset(f, 0, sizeof *f);
 	f->cfg = cfg ? *cfg : fusion_defaults();
 	f->imu = imu_defaults();
+	f->car = car_model_defaults();
+	f->gnss = gnss_pvt_defaults();
+	f->health.cfg = health_defaults();
+	f->me.cfg = mount_est_defaults();
 	f->imu_present = imu_present;
 	f->imu_block = f->cfg.imu_block > 0 ? f->cfg.imu_block : IMU_BLOCK_DEFAULT;
 	if (f->imu_block > FUSION_IMU_BLOCK_MAX) {
@@ -316,7 +326,8 @@ health_mode_t fusion_output(fusion_t *f, double t, fusion_out_t *out)
 	const health_mode_t mode = health_step(&f->health, t, &hin);
 	if (f->health.bias_bad && f->mount_ok) {
 		/* a wrong mount shows up as bias: find it again (raw GNSS meanwhile), then restart */
-		mount_est_init(&f->me, NULL);
+		const mount_est_cfg_t cfg = f->me.cfg;
+		mount_est_init(&f->me, &cfg);
 		f->mount_ok = 0;
 		f->mount_event = -1;
 	}

@@ -11,6 +11,7 @@
 #include <stdint.h>
 
 #include "esp_err.h"
+#include "fusion_settings.h"
 
 /*
  * Starts the IMU task. It probes the IMU in the background (the BNO055 needs ~650 ms after
@@ -55,3 +56,20 @@ typedef struct {
 } fusion_power_status_t;
 void gnss_fusion_power_status(fusion_power_status_t *status);
 esp_err_t gnss_fusion_power_request(fusion_power_mode_t mode);
+
+/* HTTP reads copies only. I2C and filter mutation stay on the fusion task. */
+typedef struct {
+    bool available, metrics_valid, force_raw, running, still;
+    const char *imu, *mode, *mount;
+    uint8_t addr, who_am_i;
+    int64_t at_us, sample_us;
+    uint32_t samples, overruns, i2c_errors, stalls, recoveries;
+    uint32_t accepted, rejected;
+    int rejects_in_row, mount_windows;
+    float rate_hz, nis, sigma_pos, sigma_hdg, bias_w, bias_f, ypr[3], busy_max_ms;
+    int16_t temp_c10;
+} gnss_fusion_status_t;
+void gnss_fusion_status_get(gnss_fusion_status_t *out);
+void gnss_fusion_settings_get(fusion_params_t *out, bool *active, bool *force_raw);
+/* Timeout is ambiguous only if execution started; a still-queued request is cancelled. */
+esp_err_t gnss_fusion_control(const fusion_settings_request_t *request, uint32_t wait_ms);

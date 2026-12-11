@@ -5,3 +5,8 @@ __pycache__/
 *.pyc
 .venv/
 build-*/
+
+# Fusion interface host-test executables
+tools/test/fusion_settings_host_test
+tools/test/fusion_http_host_test
+tools/test/fusion_http_stock_host_test

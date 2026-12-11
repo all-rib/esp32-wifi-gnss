@@ -2,11 +2,12 @@ idf_component_register(SRCS "app_main.c"
                             "app_version.c"
                             "generic_task.c"
                             "http_stream.c"
+                            "fusion_http.c"
                             "log_stream.c"
                             "ota_update.c"
                             "wifi_ap.c"
                             "power_save.c"
-                    PRIV_REQUIRES gnss gnss_fusion supervisor app_update esp_app_format esp_driver_gpio esp_driver_uart esp_http_server esp_hw_support esp_netif esp_pm esp_system esp_wifi lwip mbedtls spi_flash
+                    PRIV_REQUIRES gnss gnss_fusion supervisor app_update esp_app_format esp_driver_gpio esp_driver_uart esp_http_server esp_hw_support esp_netif esp_pm esp_system esp_timer esp_wifi lwip mbedtls spi_flash
                     INCLUDE_DIRS ".")
 
 # This diagnostic image changes the receiver choice and reboots itself.
