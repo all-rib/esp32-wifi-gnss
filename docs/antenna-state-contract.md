@@ -1,6 +1,7 @@
 # Antenna state contract: no data in flash, the tablet keeps it
 
-Version 1 (draft 2026-12-11). Shared by the firmware (`main/`, `components/`) and the tablet app.
+Version 1.1 (2026-12-11; 1.0 the same day). 1.1: the black box is a 3-byte event log (`bb.events`
+replaces `bb.record`), POST `/keep` names the antenna, unknown kinds, number format, atomic save. Shared by the firmware (`main/`, `components/`) and the tablet app.
 A change to this file changes both sides; neither side changes it alone.
 
 ## Rule
@@ -36,22 +37,46 @@ base MAC + 1 on the last byte), and never uses a cached identity for storage.
 | kind | mode | payload | when the antenna offers it |
 | --- | --- | --- | --- |
 | `imu.mount` | replace | 1 byte version (1) + 9 float32 little-endian, rows forward/left/up in board axes = 37 B | the filter's mount converged and stayed in use 120 s; or `-` (forget) after a mount re-learn or a mount the health monitor dropped |
-| `bb.record` | append | 1 byte version (1) + `bb_record_t` as in `components/supervisor/include/bb_core.h` (368 B, little-endian, no padding beyond the struct's own) = 369 B | a boot ended (the record of the previous boot, available after the reset) |
+| `bb.events` | append | 1 byte version (1) + uint32 LE sequence number of the first event + N events of 3 bytes (uint16 LE seconds since power-on, mod 65536; uint8 event code, table below), N 1 to 64: at most 197 B | events not acknowledged yet: one item carries all of them, `rev` = sequence number of the newest |
 
-`replace`: the tablet keeps one value per MAC; `-` deletes it. `append`: the tablet keeps every
-record (at most the newest 64 per MAC), keyed by `boot` + `rev`.
+`replace`: the tablet keeps one value per MAC; `-` deletes it. `append` (`bb.events`): the tablet
+keeps every event, keyed by `boot` + event sequence number (the first event's number + its index),
+at most the newest 2000 events per MAC.
+
+Event codes (1 byte; the firmware's table is `components/supervisor/include/bb_events.h`; codes are
+never reused, new ones are added at the end; a code the tablet does not know is shown as its number):
+
+| code | event | code | event |
+| --- | --- | --- | --- |
+| 1 | boot after power-on | 14 | temperature back to normal |
+| 2 | boot after panic | 15 | free heap low |
+| 3 | boot after interrupt watchdog | 16 | free heap back |
+| 4 | boot after task watchdog | 17 | tablet joined the Wi-Fi |
+| 5 | boot after brownout | 18 | tablet left the Wi-Fi |
+| 6 | boot after software restart | 19 | firmware update received, waiting for confirmation |
+| 7 | wake from deep sleep | 20 | firmware update confirmed |
+| 8 | safe mode entered | 21 | firmware update rolled back |
+| 9 | GNSS silent | 22 | deep sleep entered |
+| 10 | GNSS back | 23 | mount learned |
+| 11 | IMU silent | 24 | mount dropped |
+| 12 | IMU back | 25 | boot after abort |
+| 13 | temperature high | 26 | boot after other reset |
 
 ### GET `/keep`
 
 ```
 mac=94:51:dc:2d:17:b4
 boot=5f3a9c21
+now=8125
 want=imu.mount
-item=bb.record 7 0100000002000000...
+item=bb.events 7 0101000000050000011e0011...
 ```
 
 - `boot`: 8 hex digits, random, made at power-on and kept in RTC: the same across deep sleep, panic
   and watchdog resets, new after a power-on.
+- `now`: seconds since power-on, mod 65536 (same clock as the event times), so the tablet can put
+  its own clock on the events: event time = tablet time - ((`now` - t) mod 65536) s. Events older
+  than 18 h cannot be placed; the tablet reads `/keep` within seconds of connecting.
 - `want=<kind>`: the antenna has no value for this kind (power-on) and asks the tablet to restore
   it. One line per kind. While a kind is wanted, the antenna never offers an `item` of that kind.
 - `item=<kind> <rev> <payload>`: something to keep. `rev` is a decimal integer, 1 to 4294967295,
@@ -64,14 +89,21 @@ item=bb.record 7 0100000002000000...
 ### POST `/keep`
 
 ```
-ack=bb.record 7
+mac=94:51:dc:2d:17:b4
+boot=5f3a9c21
+ack=bb.events 7
 put=imu.mount 01000000803f...
 done=restore
 ```
 
+- `mac=` and `boot=` come first and must match the antenna's own (`412` otherwise, nothing applied):
+  a POST meant for another antenna, or for this one before a power-on, is refused.
+
 - `ack=<kind> <rev>`: the tablet has written this item to its storage and the write completed.
-  The antenna drops the item if `rev` matches the one it offers; an `ack` for an older or unknown
-  `rev` is ignored (no error), so a repeated `ack` is harmless.
+  For `replace` kinds the antenna drops the item if `rev` matches the one it offers. For `bb.events`
+  it drops every event up to sequence number `rev`; events that arrived after the GET stay and are
+  offered again. An `ack` for an older or unknown `rev` is ignored (no error), so a repeated `ack`
+  is harmless.
 - `put=<kind> <payload>`: restore for a wanted kind. The antenna validates the payload (size,
   version, values) before using it; a bad payload is treated as "nothing to restore".
 - `done=restore`: the tablet sent everything it has for the wanted kinds (possibly nothing). The
@@ -81,8 +113,12 @@ done=restore
 
 ### Tablet rules
 
-- Save first, then `ack`. If the save fails, no `ack`; the antenna keeps offering the item.
-- An item with the same `boot` + `kind` + `rev` already saved is acknowledged without writing again.
+- Save first, then `ack`. The save is atomic and on disk (temp file, flush, rename) before the `ack`.
+  If the save fails, no `ack`; the antenna keeps offering the item.
+- A kind the tablet does not know is kept as a `replace` kind (newest payload per MAC), acknowledged,
+  and sent back with `put` if the antenna ever wants it.
+- An item with the same `boot` + `kind` + `rev` already saved is acknowledged without writing again;
+  `bb.events` already saved (same `boot` + sequence number) are not stored twice.
 - For `replace` kinds, a value from a newer `boot`/`rev` replaces the stored one; `-` deletes it.
 - The tablet reads `/keep` only when the antenna says there is something: `keep_pending` > 0 or
   `keep_want=1` (in `/info`, in the `/gnss/settings` status lines and in `/fusion/status`).
@@ -92,8 +128,10 @@ done=restore
 
 - Pending items live in RAM + RTC; a power-on loses the ones not acknowledged. `keep_pending`
   counts them.
-- A `bb.record` is kept in the RTC ring (4 records) until acknowledged or pushed out by newer ones;
-  `keep_dropped` counts records lost before the tablet kept them.
+- Events live in a ring of 64 in RTC RAM (3 bytes each, plus their sequence numbers), never in
+  flash, until acknowledged. A full ring drops its oldest event and `keep_dropped` counts it. A
+  power-on loses them: without the tablet there is no way to read them anyway.
+- `/blackbox` (bench tool) shows the same ring and the counters; no other black box data is kept.
 - After a power-on, `imu.mount` starts wanted. The filter runs on GNSS (and learns a mount again)
   until a `put` arrives; a learned mount that converges before the restore wins and is offered as
   an item once the `want` is closed.
@@ -104,6 +142,8 @@ Same contract as `/gnss/settings` (developer guide, "GNSS settings contract"):
 
 - `GET`: `mac=`, status lines (`fusion=on|off|no_imu`, `force_raw=0|1`, `restart_pending=0|1`), then
   one `name=value` line per catalog entry with the value in use.
+  Numbers: the antenna prints `%.6g` (exponent allowed); the tablet sends plain decimals (no
+  exponent, at most 6 significant digits) and treats a read-back within a relative 1e-5 as equal.
 - `POST`: any subset of `name=value` lines, or exactly one `cmd=` line. All lines are validated
   first (name in the catalog, value a number inside its `min`..`max`); one bad line = `400` and
   nothing applied. `409` while busy. Success = `200` with the GET body read back after applying.
