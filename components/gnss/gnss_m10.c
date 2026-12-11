@@ -113,7 +113,7 @@ static const gnss_m10_setting_t GNSS_M10_SETTINGS[] = {
 	{ 0x10310021, 1, GNSS_M10_GROUP_SIGNAL, F, 1, "CFG-SIGNAL-GAL_ENA", "Galileo on." },
 	{ 0x10310007, 1, GNSS_M10_GROUP_SIGNAL, F, 1, "CFG-SIGNAL-GAL_E1_ENA", "Galileo E1 on." },
 	{ 0x10310022, 1, GNSS_M10_GROUP_SIGNAL, GNSS_M10_VALUE_BEIDOU, 0, "CFG-SIGNAL-BDS_ENA",
-	  "BeiDou on/off: runtime choice (/gnss/config, NVS) or Kconfig default." },
+	  "BeiDou on/off: runtime choice (/gnss/config, kept in RAM) or Kconfig default." },
 	{ 0x1031000d, 1, GNSS_M10_GROUP_SIGNAL, F, 0, "CFG-SIGNAL-BDS_B1_ENA",
 	  "BeiDou B1I off: B1C is used instead (8 Hz class instead of 3 Hz)." },
 	{ 0x1031000f, 1, GNSS_M10_GROUP_SIGNAL, F, 1, "CFG-SIGNAL-BDS_B1C_ENA",

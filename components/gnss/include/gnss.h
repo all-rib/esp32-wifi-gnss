@@ -63,16 +63,16 @@ gnss_loopback_result_t gnss_uart_loopback_test(TickType_t timeout_ticks);
 void gnss_config_status_get(gnss_config_status_t *status);
 
 /*
- * Saves the BeiDou choice in NVS (GNSS_BEIDOU_CHOICE_DEFAULT erases it) and
- * reconfigures the module, waiting up to `timeout` for the result. *status is
- * filled in every case except ESP_ERR_INVALID_STATE.
+ * Sets the BeiDou choice in the kept set (GNSS_BEIDOU_CHOICE_DEFAULT puts the
+ * Kconfig default back) and reconfigures the module, waiting up to `timeout`
+ * for the result. *status is filled in every case except ESP_ERR_INVALID_STATE.
  *
- *   ESP_OK                 saved and confirmed by the module
- *   ESP_ERR_INVALID_STATE  another configuration pass is running (nothing saved)
+ *   ESP_OK                 kept and confirmed by the module
+ *   ESP_ERR_INVALID_STATE  another configuration pass is running (nothing kept)
  *   ESP_FAIL / ESP_ERR_TIMEOUT
- *                          saved, but the module did not confirm (yet); the
+ *                          kept, but the module did not confirm (yet); the
  *                          boot pass reapplies it
- *   other                  saving to NVS failed
+ *   ESP_ERR_NO_MEM         no memory for the request
  */
 esp_err_t gnss_config_beidou_set(gnss_beidou_choice_t choice, TickType_t timeout,
 				 gnss_config_status_t *status);
@@ -87,13 +87,14 @@ esp_err_t gnss_config_beidou_set(gnss_beidou_choice_t choice, TickType_t timeout
 esp_err_t gnss_settings_read(gnss_settings_snapshot_t *snapshot, TickType_t timeout);
 
 /*
- * POST /gnss/settings: merges present[] values into the stored set (or resets
- * it to the firmware defaults), saves it in NVS, applies it and reads back.
- *   ESP_OK                 every key read back equals the stored set
+ * POST /gnss/settings: merges present[] values into the kept set (or resets
+ * it to the firmware defaults), keeps it in RAM plus a sealed copy in RTC memory
+ * (never in flash), applies it and reads back. After a power-on the firmware
+ * defaults apply until the tablet sends its set again.
+ *   ESP_OK                 every key read back equals the kept set
  *   ESP_FAIL / ESP_ERR_TIMEOUT
- *                          saved, but not (yet) confirmed by the module
- *   ESP_ERR_INVALID_STATE  a configuration pass is running; nothing saved (409)
- *   other                  saving to NVS failed
+ *                          kept, but not (yet) confirmed by the module
+ *   ESP_ERR_INVALID_STATE  a configuration pass is running; nothing kept (409)
  */
 esp_err_t gnss_settings_apply(const uint32_t *values, const bool *present, bool reset,
 			      uint32_t filter_index, bool filter_present,

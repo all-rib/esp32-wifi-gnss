@@ -24,6 +24,7 @@
 
 #include "driver/gpio.h"
 #include "driver/uart.h"
+#include "esp_attr.h"
 #include "esp_log.h"
 #include "esp_task_wdt.h"
 #include "esp_timer.h"
@@ -32,11 +33,11 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "freertos/timers.h"
-#include "nvs.h"
 
 #include "gnss.h"
 #include "gnss_m10.h"
 #include "reset_ctl.h"
+#include "rtc_seal.h"
 #include "test_hooks.h"
 #include "ubx.h"
 #if CONFIG_GNSS_FUSION
@@ -88,13 +89,10 @@
 #define GNSS_UBX_FRAME_QUEUE_LENGTH 4
 /* fix_hz is averaged over this many one-second buckets. */
 #define GNSS_FIX_RATE_WINDOW_S 10
-#define GNSS_NVS_NAMESPACE "gnss"
-/* Legacy single BeiDou choice (firmware before /gnss/settings); migrated on load. */
-#define GNSS_NVS_KEY_BEIDOU "beidou"
-/* The tablet's last applied set: (key ID, value) pairs, so catalog changes are tolerated. */
-#define GNSS_NVS_KEY_SETTINGS "settings"
-/* Pseudo key ID for the ESP-side filtering index inside that blob (not a u-blox key). */
-#define GNSS_NVS_FILTER_INDEX_KEY 0xE5000001u
+/* The tablet's last applied set, kept in RTC memory (gnss_rtc_set_t below). */
+#define GNSS_RTC_MAGIC 0x47535431u /* "GST1" */
+/* Pseudo key ID for the ESP-side filtering index among those pairs (not a u-blox key). */
+#define GNSS_SET_FILTER_INDEX_KEY 0xE5000001u
 
 #ifdef CONFIG_GNSS_SELECTION_PAIRS
 #define GNSS_FILTER_INDEX_DEFAULT CONFIG_GNSS_SELECTION_PAIRS
@@ -258,8 +256,10 @@ static bool s_cfg_link_ready;
 static gnss_module_state_t s_module_state = GNSS_MODULE_NOT_RESPONDING;
 /*
  * Desired value of every catalog key. The tablet owns it (POST /gnss/settings);
- * the antenna caches the last applied set in NVS and reapplies it at boot.
- * Until a tablet has sent a set, the firmware defaults of gnss_m10.c apply.
+ * the antenna keeps the last applied set in RAM plus a sealed copy in RTC memory,
+ * and reapplies it at every boot that kept RTC memory (deep sleep, panic,
+ * watchdog, restart). Nothing is in flash: after a power-on, and until a tablet
+ * has sent a set, the firmware defaults of gnss_m10.c apply.
  */
 static uint32_t s_desired[GNSS_M10_MAX_SETTINGS];
 static bool s_desired_saved;
@@ -1159,17 +1159,27 @@ static const gnss_m10_io_t s_m10_io = {
 	.now_ms = m10_io_now_ms,
 };
 
-/* --- Configuration task, NVS and status ---------------------------------- */
+/* --- Configuration task, kept set and status ----------------------------- */
 
 typedef struct {
 	uint32_t key;
 	uint32_t value;
-} gnss_nvs_pair_t;
+} gnss_set_pair_t;
 
+/*
+ * The tablet's last set in RTC memory: (key ID, value) pairs, so an image with a
+ * changed catalog still takes the keys it knows (the copy outlives an OTA
+ * restart). Sealed (rtc_seal.h); a power-on leaves no valid copy. 404 bytes.
+ */
 typedef struct {
+	uint32_t magic;
 	uint32_t count;
-	gnss_nvs_pair_t pairs[GNSS_M10_MAX_SETTINGS + 1]; /* + the filtering index */
-} gnss_nvs_settings_t;
+	gnss_set_pair_t pairs[GNSS_M10_MAX_SETTINGS + 1]; /* + the filtering index */
+	uint32_t crc;
+} gnss_rtc_set_t;
+RTC_SEAL_LAYOUT(gnss_rtc_set_t);
+
+static RTC_NOINIT_ATTR gnss_rtc_set_t s_rtc_set;
 
 static int gnss_bds_index(void)
 {
@@ -1187,7 +1197,7 @@ static void gnss_desired_defaults(uint32_t *values)
 	}
 }
 
-/* Defaults, then the legacy BeiDou choice, then the tablet's stored set. */
+/* Defaults, then the tablet's set kept in RTC memory (none after a power-on). */
 static void gnss_desired_load(void)
 {
 	size_t count;
@@ -1195,39 +1205,27 @@ static void gnss_desired_load(void)
 	uint32_t values[GNSS_M10_MAX_SETTINGS];
 	uint32_t filter_index = GNSS_FILTER_INDEX_DEFAULT;
 	bool saved = false;
-	nvs_handle_t handle;
 
 	gnss_desired_defaults(values);
 
-	if (nvs_open(GNSS_NVS_NAMESPACE, NVS_READONLY, &handle) == ESP_OK) {
-		uint8_t beidou = 0;
-		if (nvs_get_u8(handle, GNSS_NVS_KEY_BEIDOU, &beidou) == ESP_OK && gnss_bds_index() >= 0) {
-			values[gnss_bds_index()] = beidou != 0;
-			saved = true;
-		}
-
-		gnss_nvs_settings_t *stored = calloc(1, sizeof(*stored));
-		size_t size = sizeof(*stored);
-		if (stored != NULL &&
-		    nvs_get_blob(handle, GNSS_NVS_KEY_SETTINGS, stored, &size) == ESP_OK &&
-		    stored->count <= GNSS_M10_MAX_SETTINGS + 1) {
-			for (uint32_t p = 0; p < stored->count; p++) {
-				if (stored->pairs[p].key == GNSS_NVS_FILTER_INDEX_KEY &&
-				    stored->pairs[p].value >= GNSS_FILTER_INDEX_MIN &&
-				    stored->pairs[p].value <= GNSS_FILTER_INDEX_MAX) {
-					filter_index = stored->pairs[p].value;
-				}
-				for (size_t i = 0; i < count; i++) {
-					if (settings[i].key == stored->pairs[p].key) {
-						values[i] = stored->pairs[p].value;
-					}
+	if (rtc_sealed(&s_rtc_set, sizeof(s_rtc_set), GNSS_RTC_MAGIC) &&
+	    s_rtc_set.count <= GNSS_M10_MAX_SETTINGS + 1) {
+		for (uint32_t p = 0; p < s_rtc_set.count; p++) {
+			if (s_rtc_set.pairs[p].key == GNSS_SET_FILTER_INDEX_KEY &&
+			    s_rtc_set.pairs[p].value >= GNSS_FILTER_INDEX_MIN &&
+			    s_rtc_set.pairs[p].value <= GNSS_FILTER_INDEX_MAX) {
+				filter_index = s_rtc_set.pairs[p].value;
+			}
+			for (size_t i = 0; i < count; i++) {
+				if (settings[i].key == s_rtc_set.pairs[p].key) {
+					values[i] = s_rtc_set.pairs[p].value;
 				}
 			}
-			saved = true;
 		}
-		free(stored);
-		nvs_close(handle);
+		saved = true;
 	}
+	ESP_LOGI(TAG, "settings: %s", saved ? "the tablet's set, kept in RTC memory"
+					    : "firmware defaults until the tablet sends its set (RTC memory empty)");
 
 	xSemaphoreTake(s_cfg_mutex, portMAX_DELAY);
 	memcpy(s_desired, values, sizeof(s_desired));
@@ -1236,52 +1234,28 @@ static void gnss_desired_load(void)
 	xSemaphoreGive(s_cfg_mutex);
 }
 
-/* Stores the full set (values != NULL) or erases it (values == NULL). */
-static esp_err_t gnss_desired_store(const uint32_t *values, uint32_t filter_index)
+/*
+ * Keeps the full set (values != NULL) in RTC memory, or forgets it (values == NULL:
+ * the defaults apply at the next boot). Never touches flash; cannot fail.
+ */
+static void gnss_desired_keep(const uint32_t *values, uint32_t filter_index)
 {
 	size_t count;
 	const gnss_m10_setting_t *settings = gnss_m10_settings(&count);
-	nvs_handle_t handle;
-	esp_err_t err = nvs_open(GNSS_NVS_NAMESPACE, NVS_READWRITE, &handle);
 
-	if (err != ESP_OK) {
-		return err;
+	if (values == NULL) {
+		rtc_unseal(&s_rtc_set);
+		return;
 	}
-
-	/* The legacy single-choice key is superseded either way. */
-	err = nvs_erase_key(handle, GNSS_NVS_KEY_BEIDOU);
-	if (err == ESP_ERR_NVS_NOT_FOUND) {
-		err = ESP_OK;
+	memset(&s_rtc_set, 0, sizeof(s_rtc_set));
+	s_rtc_set.count = (uint32_t)count + 1;
+	for (size_t i = 0; i < count; i++) {
+		s_rtc_set.pairs[i].key = settings[i].key;
+		s_rtc_set.pairs[i].value = values[i];
 	}
-
-	if (err == ESP_OK && values == NULL) {
-		err = nvs_erase_key(handle, GNSS_NVS_KEY_SETTINGS);
-		if (err == ESP_ERR_NVS_NOT_FOUND) {
-			err = ESP_OK;
-		}
-	} else if (err == ESP_OK) {
-		gnss_nvs_settings_t *stored = calloc(1, sizeof(*stored));
-		if (stored == NULL) {
-			err = ESP_ERR_NO_MEM;
-		} else {
-			stored->count = (uint32_t)count + 1;
-			for (size_t i = 0; i < count; i++) {
-				stored->pairs[i].key = settings[i].key;
-				stored->pairs[i].value = values[i];
-			}
-			stored->pairs[count].key = GNSS_NVS_FILTER_INDEX_KEY;
-			stored->pairs[count].value = filter_index;
-			err = nvs_set_blob(handle, GNSS_NVS_KEY_SETTINGS, stored,
-					   sizeof(stored->count) + (count + 1) * sizeof(stored->pairs[0]));
-			free(stored);
-		}
-	}
-
-	if (err == ESP_OK) {
-		err = nvs_commit(handle);
-	}
-	nvs_close(handle);
-	return err;
+	s_rtc_set.pairs[count].key = GNSS_SET_FILTER_INDEX_KEY;
+	s_rtc_set.pairs[count].value = filter_index;
+	rtc_seal(&s_rtc_set, sizeof(s_rtc_set), GNSS_RTC_MAGIC);
 }
 
 static const char *gnss_cfg_request_name(gnss_cfg_request_type_t type)
@@ -1580,18 +1554,9 @@ esp_err_t gnss_settings_apply(const uint32_t *values, const bool *present, bool 
 	}
 	xSemaphoreGive(s_cfg_mutex);
 
-	/* Save first: the set must survive even if the module never answers. */
-	const esp_err_t stored = gnss_desired_store(reset ? NULL : merged, merged_filter);
-	if (stored != ESP_OK) {
-		ESP_LOGE(TAG, "saving GNSS settings failed: %s", esp_err_to_name(stored));
-		xSemaphoreTake(s_cfg_mutex, portMAX_DELAY);
-		s_cfg_busy = false;
-		gnss_snapshot_fill(snapshot);
-		xSemaphoreGive(s_cfg_mutex);
-		return stored;
-	}
-
+	/* Kept first (RAM + RTC memory): the set survives a reset even if the module never answers. */
 	xSemaphoreTake(s_cfg_mutex, portMAX_DELAY);
+	gnss_desired_keep(reset ? NULL : merged, merged_filter);
 	memcpy(s_desired, merged, sizeof(s_desired));
 	s_desired_saved = !reset;
 	s_filter_index = merged_filter;

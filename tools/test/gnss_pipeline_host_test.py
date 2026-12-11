@@ -59,11 +59,11 @@ static gnss_m10_report_t s_last_report;
 static uint32_t s_rate_hz=10;
 static gnss_module_state_t s_module_state=GNSS_MODULE_OK;
 static int s_cfg_mutex, s_cfg_done, s_cfg_request_queue;
-static int store_error=0x1105, stores, erases, requests;
+static int stores, erases, requests;
 static int xSemaphoreTake(int semaphore, unsigned timeout) { (void)semaphore; (void)timeout; return 1; }
 static void xSemaphoreGive(int semaphore) { (void)semaphore; }
 static int xQueueSend(int queue, const void *request, unsigned timeout) { (void)queue; (void)request; (void)timeout; requests++; return 1; }
-static esp_err_t gnss_desired_store(const uint32_t *values, uint32_t filter_index) { (void)filter_index; if (values) stores++; else erases++; return store_error; }
+static void gnss_desired_keep(const uint32_t *values, uint32_t filter_index) { (void)filter_index; if (values) stores++; else erases++; }
 #define GNSS_FILTER_INDEX_DEFAULT 3
 static volatile uint32_t s_filter_index = GNSS_FILTER_INDEX_DEFAULT;
 #define ESP_LOGI(...) ((void)0)
@@ -154,17 +154,14 @@ int main(void) {
     uint32_t values[GNSS_M10_MAX_SETTINGS]={0}; bool present[GNSS_M10_MAX_SETTINGS]={false};
     gnss_settings_snapshot_t snap;
     values[meas]=200; present[meas]=true;
-    /* NVS failure: nothing applied, busy released, set unchanged. */
-    assert(gnss_settings_apply(values,present,false,0,false,100,&snap)==store_error);
-    assert(stores==1 && requests==0 && !s_cfg_busy && s_desired[meas]==100);
-    /* Busy: 409 before anything is saved. */
+    /* Busy: 409 before anything is kept, set unchanged. */
     s_cfg_busy=true;
     assert(gnss_settings_apply(values,present,false,0,false,100,&snap)==ESP_ERR_INVALID_STATE);
-    assert(stores==1 && requests==0 && s_cfg_busy);
-    /* No module locked yet: saved, not applied, busy released. */
-    s_cfg_busy=false; store_error=ESP_OK; s_cfg_link_ready=false;
+    assert(stores==0 && requests==0 && s_cfg_busy && s_desired[meas]==100);
+    /* No module locked yet: kept (RAM + RTC, nothing in flash), not applied, busy released. */
+    s_cfg_busy=false; s_cfg_link_ready=false;
     assert(gnss_settings_apply(values,present,false,0,false,100,&snap)==ESP_ERR_TIMEOUT);
-    assert(stores==2 && requests==0 && !s_cfg_busy && s_desired[meas]==200 && s_desired_saved);
+    assert(stores==1 && requests==0 && !s_cfg_busy && s_desired[meas]==200 && s_desired_saved);
     /* Applied and read back equal: 200. */
     s_cfg_link_ready=true;
     for (size_t i=0;i<count;i++){ s_last_report.state[i]=GNSS_M10_KEY_VALUE; s_last_report.value[i]=s_desired[i]; }
@@ -193,7 +190,7 @@ int main(void) {
     gnss_config_status_t status={0};
     assert(gnss_config_beidou_set(GNSS_BEIDOU_CHOICE_OFF,100,&status)==ESP_OK);
     assert(s_desired[bds]==0 && !status.beidou && status.beidou_saved && status.module==GNSS_MODULE_OK);
-    puts("GNSS parser/rate/save checks passed: 10 Hz input, mock exclusion, no-fix forwarding, HDOP discard, idle decay, settings save failure, busy, missing link, read-back match/mismatch, reset, filtering index and legacy BeiDou");
+    puts("GNSS parser/rate/keep checks passed: 10 Hz input, mock exclusion, no-fix forwarding, HDOP discard, idle decay, busy, kept before apply with no link, read-back match/mismatch, reset, filtering index and legacy BeiDou");
 }
 '''
 with tempfile.TemporaryDirectory(prefix='gnss-pipeline-') as directory:

@@ -31,7 +31,7 @@
 typedef enum {
 	GNSS_BEIDOU_CHOICE_OFF = 0,
 	GNSS_BEIDOU_CHOICE_ON = 1,
-	GNSS_BEIDOU_CHOICE_DEFAULT = 2, /* Erase the saved choice (NVS). */
+	GNSS_BEIDOU_CHOICE_DEFAULT = 2, /* Back to the Kconfig default. */
 } gnss_beidou_choice_t;
 
 typedef enum {
@@ -42,7 +42,7 @@ typedef enum {
 
 typedef struct {
 	bool beidou;            /* Effective BeiDou B1C state being applied. */
-	bool beidou_saved;      /* An operator choice is stored in NVS. */
+	bool beidou_saved;      /* A tablet set is kept (RAM and RTC memory). */
 	uint32_t rate_hz;       /* Navigation rate the module is configured for. */
 	uint32_t fix_hz_tenths; /* Valid physical UART fixes/s over 10 s, x10. */
 	gnss_module_state_t module;
