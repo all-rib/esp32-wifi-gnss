@@ -37,6 +37,7 @@
 
 #include "app_version.h"
 #include "ota_update.h"
+#include "relay_link.h"
 
 #define OTA_REQUEST_QUEUE_LENGTH 1
 #define OTA_WORKER_TASK_STACK_SIZE 7168
@@ -537,7 +538,12 @@ static void ota_worker_task(void *arg)
 		bool restart_required = false;
 		const int socket_fd = httpd_req_to_sockfd(async_req.req);
 		httpd_handle_t server = async_req.req->handle;
+		/* The relays go off while the image is written and through the restart. */
+		relay_link_set_ota_hold(true);
 		const esp_err_t result = ota_flash_receive(&async_req, &restart_required);
+		if (!restart_required) {
+			relay_link_set_ota_hold(false);
+		}
 
 		if (httpd_req_async_handler_complete(async_req.req) != ESP_OK) {
 			ESP_LOGW(TAG, "OTA worker failed to complete async request");

@@ -40,6 +40,7 @@
 #include "http_util.h"
 #include "log_stream.h"
 #include "ota_update.h"
+#include "relay_link.h"
 #include "stream_pacing.h"
 
 #define HTTP_REQUEST_QUEUE_LENGTH CONFIG_STREAM_MAX_HTTP_CLIENTS
@@ -849,10 +850,10 @@ esp_err_t http_stream_stack_init(void)
 	 */
 	config.lru_purge_enable = false;
 	/*
-	 * Fourteen handlers are registered below (/stream, /view, /write,
+	 * Fifteen handlers are registered below (/stream, /view, /write,
 	 * /gnss/loopback, /info, GET+POST /gnss/config, GET+POST /gnss/settings,
-	 * four OTA routes, /log). Sized with headroom so the next route does not
-	 * trip ESP_ERROR_CHECK at boot.
+	 * four OTA routes, /log, /relays). One slot is left: the next route
+	 * after that must raise this, or ESP_ERROR_CHECK trips at boot.
 	 */
 	config.max_uri_handlers = 16;
 	config.max_open_sockets = CONFIG_STREAM_MAX_HTTP_CLIENTS + 4;
@@ -873,6 +874,7 @@ esp_err_t http_stream_stack_init(void)
 	ESP_ERROR_CHECK(httpd_register_err_handler(server, HTTPD_404_NOT_FOUND, http_not_found_handler));
 	ESP_ERROR_CHECK(ota_update_register_http_handlers(server));
 	ESP_ERROR_CHECK(log_stream_register_http_handlers(server));
+	ESP_ERROR_CHECK(relay_link_register_http_handlers(server));
 
 	return ESP_OK;
 }

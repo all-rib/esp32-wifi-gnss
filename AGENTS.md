@@ -5,6 +5,13 @@ repos, the hardware, the firmware, the tablet app and the OTA flow. This file is
 the short list of rules and working habits that saved (or would have saved)
 time in earlier sessions.
 
+## Model choice and section control
+
+Follow [`docs/ai/model-policy.md`](docs/ai/model-policy.md) when choosing a
+model or reasoning effort. For section-control work, then read
+[`docs/section-control/status.md`](docs/section-control/status.md); it points
+to the plan and records the next bounded task. Keep these records concise.
+
 ## Where to work
 
 - Antenna firmware changes go in **this repo** (libre, `~/git/personal/esp32_wifi`),

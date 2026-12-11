@@ -69,6 +69,8 @@ timer-service tasks. This application adds these unpinned tasks:
 | `http_write` | `http_stream_stack_init()` | Owns the single asynchronous `/write` upload and forwards its bytes into the GNSS parser. |
 | `ota_worker` | `ota_update_stack_init()` | Receives one asynchronous `/flash` upload, verifies it, writes the inactive OTA slot, and selects it for the next boot. |
 | `log_worker` | `log_stream_start_task()` | Owns the single asynchronous `/log` response and tails the ring buffer filled by the `esp_log_set_vprintf()` capture hook. |
+| `relay` | `relay_link_stack_init()` | Sends the section relay byte on RS485 every 200 ms (and at once on a change) and reads the board's reply. See [Section relays](#section-relays). |
+| `relay_udp` | `relay_link_start_udp_task()` | Receives the tablet's section commands on UDP port 5005 and answers each with the link's status. |
 | `generic` | `generic_stack_init()` | Event-driven LED template task. GPIO2 blinks five times at startup, remains off while idle, and toggles after each packet successfully sent to an HTTP client. |
 
 The HTTP daemon stays available while endless responses run in worker tasks.
@@ -326,6 +328,38 @@ to pause/resume.
 Because this shares the same cable as flashing and the boot/log console, do
 not run `make monitor` or `idf.py monitor` at the same time as the mock
 script — both want exclusive access to `/dev/ttyUSB0`.
+
+## Section relays
+
+The tablet switches the implement's sections through this antenna: it sends the
+sections it wants on as a UDP datagram, the antenna passes them to the relay
+board as one RS485 byte and tells the tablet what the board answered. The
+tablet paints a section only once the board says its valve is on.
+
+- **RS485:** hardware `UART_NUM_2`, GPIO25 TX / GPIO26 RX / GPIO27 DE (the
+  UART's RTS in RS485 half-duplex mode: high only while a byte goes out), 9600
+  8N1. Transceiver, DE + /RE wiring and the DE pull-down belong to the board
+  design (3.3 V transceiver, or a level shift on RO: GPIO26 is not 5 V tolerant).
+- **Byte, both ways:** bits 0-6 = sections 1-7 (bit 0 = the driver's left).
+  `0xxxxxxx` = command (valves we want on), `1xxxxxxx` = the board's reply
+  (valves it actuated). A received byte with bit 7 = 0 is never taken as a
+  reply, so an echo of our own command cannot look like a valve that switched.
+- **Repeat:** the byte goes out every 200 ms even when it is `0x00` (the board
+  switches its relays off by itself after silence, and its replies are how the
+  tablet learns that a board is there), and at once when the command changes.
+- **Fail-safe:** `0x00` at boot before Wi-Fi starts, one second after the last
+  accepted datagram, and while an OTA image is written (through its restart).
+- **UDP, port 5005** (`main/relay_proto.h`): tablet -> antenna `'S'`, version 1,
+  seq, mask, XOR of the four; antenna -> tablet `'R'`, version 1, seq, byte sent
+  to the board, board mask, flags (1 board answered within 600 ms, 2 OTA hold,
+  4 watchdog), board reply age in 10 ms (255 = never), XOR of the seven. A
+  datagram whose seq is not newer than the last accepted one is ignored until
+  the watchdog has dropped the command.
+- **Status:** `curl http://192.168.4.1/relays` (byte sent, command, board
+  mask and age, counters).
+- **Bench:** `tools/relay_send.py 1 2` stands in for the tablet (sections 1 and
+  2) and prints every answer; Ctrl+C and the relays go off within a second.
+  Host tests: `make -C tools/test`.
 
 ## LED indication
 

@@ -24,6 +24,7 @@
 #include "http_stream.h"
 #include "log_stream.h"
 #include "ota_update.h"
+#include "relay_link.h"
 #include "wifi_ap.h"
 
 #ifdef GNSS_SERIAL_SELFTEST
@@ -114,6 +115,12 @@ void app_main(void)
 	init_nvs();
 
 	/*
+	 * Section relays before Wi-Fi: the board's first byte is 0x00, and it
+	 * keeps getting 0x00 until the tablet asks for sections.
+	 */
+	ESP_ERROR_CHECK(relay_link_stack_init());
+
+	/*
 	 * Start the LED indicator early so its five-blink startup sequence runs while
 	 * the remaining stacks initialize. The GNSS init task performs UART setup and
 	 * baud scan later so a disconnected device cannot delay Wi-Fi or HTTP.
@@ -133,11 +140,12 @@ void app_main(void)
 	ESP_ERROR_CHECK(gnss_stack_start_tasks());
 	ESP_ERROR_CHECK(http_stream_start_tasks());
 	ESP_ERROR_CHECK(log_stream_start_task());
+	ESP_ERROR_CHECK(relay_link_start_udp_task());
 
 	log_chip_info();
 
 	/* Mirrors the *_start_task calls above; update both together. */
-	ESP_LOGI(TAG, "tasks: led,ota,gnss,http_stream,log_stream");
+	ESP_LOGI(TAG, "tasks: led,ota,gnss,http_stream,log_stream,relay,relay_udp");
 
 	uint8_t mac[6];
 	ESP_ERROR_CHECK(esp_efuse_mac_get_default(mac));

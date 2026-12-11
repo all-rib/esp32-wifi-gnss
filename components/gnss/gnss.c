@@ -41,12 +41,11 @@
 #define UART2_TX_PIN GPIO_NUM_17
 #define UART2_RX_PIN GPIO_NUM_16
 
-/* UART1 probe — GPIO9 RX / GPIO10 TX (safe at runtime with DIO flash mode). */
-#define UART1_PORT              UART_NUM_2
-#define UART1_TX_PIN            GPIO_NUM_10
-#define UART1_RX_PIN            GPIO_NUM_9
-#define UART1_PROBE_TASK_STACK  3072
-#define UART1_PROBE_TASK_PRIO   (tskIDLE_PRIORITY + 2)
+/*
+ * Hardware UART_NUM_2 is not used here: it belongs to the section relay link
+ * (main/relay_link.c, GPIO25/26/27). The old probe that scanned it on GPIO9/10
+ * is gone - those pins are flash lines inside the WROOM-32E module.
+ */
 
 #define UART_DRIVER_RX_BUFFER_SIZE 2048
 #define UART_READ_CHUNK_SIZE 512
@@ -1631,80 +1630,6 @@ static gnss_loopback_result_t uart_loopback_test(uart_port_t port)
 	return result;
 }
 
-static void uart1_probe_task(void *arg)
-{
-	const uart_config_t uart_config = {
-		.baud_rate  = UART2_BAUD_SCAN_RATES[0].baud_rate,
-		.data_bits  = UART_DATA_8_BITS,
-		.parity     = UART_PARITY_DISABLE,
-		.stop_bits  = UART_STOP_BITS_1,
-		.flow_ctrl  = UART_HW_FLOWCTRL_DISABLE,
-		.source_clk = UART_SCLK_DEFAULT,
-	};
-
-	if (uart_driver_install(UART1_PORT, UART_DRIVER_RX_BUFFER_SIZE,
-				0, 0, NULL, 0) != ESP_OK) {
-		ESP_LOGW(TAG, "UART1: driver install failed, skipping probe");
-		vTaskDelete(NULL);
-		return;
-	}
-	uart_param_config(UART1_PORT, &uart_config);
-	uart_set_pin(UART1_PORT, UART1_TX_PIN, UART1_RX_PIN,
-		     UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
-	uart_flush_input(UART1_PORT);
-
-	nmea_probe_state_t probe;
-	nmea_probe_reset(&probe);
-
-	size_t scan_index = 0;
-	TickType_t baud_started = xTaskGetTickCount();
-	uint8_t buf[UART_READ_CHUNK_SIZE];
-
-	ESP_LOGI(TAG, "UART1: probing at %d baud",
-		 UART2_BAUD_SCAN_RATES[0].baud_rate);
-
-	for (;;) {
-		const int n = uart_read_bytes(UART1_PORT, buf, sizeof(buf),
-					      pdMS_TO_TICKS(UART_READ_WAIT_MS));
-		if (n > 0 && nmea_probe_feed(&probe, buf, n)) {
-			ESP_LOGI(TAG, "UART1 locked at %d baud",
-				 UART2_BAUD_SCAN_RATES[scan_index].baud_rate);
-			break;
-		}
-
-		const uint32_t dwell = UART2_BAUD_SCAN_RATES[scan_index].dwell_ms;
-		if ((xTaskGetTickCount() - baud_started) < pdMS_TO_TICKS(dwell)) {
-			continue;
-		}
-
-		const size_t old_index = scan_index;
-		scan_index = (scan_index + 1) % UART2_BAUD_SCAN_RATE_COUNT;
-		baud_started = xTaskGetTickCount();
-		nmea_probe_reset(&probe);
-		uart_set_baudrate(UART1_PORT,
-				  (uint32_t)UART2_BAUD_SCAN_RATES[scan_index].baud_rate);
-		uart_flush_input(UART1_PORT);
-		ESP_LOGI(TAG, "UART1: probing at %d baud",
-			 UART2_BAUD_SCAN_RATES[scan_index].baud_rate);
-
-		if (old_index != UART2_BAUD_SCAN_RATE_COUNT - 1) {
-			continue;
-		}
-
-		/* Full scan cycle with no valid NMEA — run loopback test. */
-		const gnss_loopback_result_t lb = uart_loopback_test(UART1_PORT);
-		if (lb.detected) {
-			ESP_LOGI(TAG, "UART1 loopback: yes baud=%d", lb.baud_rate);
-		} else {
-			ESP_LOGI(TAG, "UART1 loopback: no");
-		}
-		break;
-	}
-
-	uart_driver_delete(UART1_PORT);
-	vTaskDelete(NULL);
-}
-
 esp_err_t gnss_stack_start_tasks(void)
 {
 	BaseType_t created = xTaskCreatePinnedToCore(gnss_filter_task,
@@ -1750,18 +1675,6 @@ esp_err_t gnss_stack_start_tasks(void)
 					 GNSS_INIT_TASK_PRIORITY,
 					 NULL,
 					 tskNO_AFFINITY);
-	if (created != pdPASS) {
-		return ESP_ERR_NO_MEM;
-	}
-
-	/* Probe UART1 in parallel — logs "UART1 locked/loopback/no" to UART0. */
-	created = xTaskCreatePinnedToCore(uart1_probe_task,
-					  "uart1_probe",
-					  UART1_PROBE_TASK_STACK,
-					  NULL,
-					  UART1_PROBE_TASK_PRIO,
-					  NULL,
-					  tskNO_AFFINITY);
 	if (created != pdPASS) {
 		return ESP_ERR_NO_MEM;
 	}

@@ -1,2 +1,3 @@
 gnss_m10_host_test
 stream_pacing_host_test
+relay_proto_host_test
