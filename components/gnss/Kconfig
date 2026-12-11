@@ -111,4 +111,23 @@ menu "GNSS library"
 
     endmenu
 
+    config GNSS_TEST_CRASH_S
+        int "TEST ONLY: crash this many seconds after the GNSS tasks start (0 = never)"
+        default 0
+        help
+            For proving the crash-loop guard on the bench (components/supervisor):
+            the firmware aborts this long after the GNSS tasks started, M10 or not.
+            Two such resets switch the fusion off, two more switch the GNSS tasks
+            off too (safe mode: AP, HTTP, OTA and /log stay up). Never set it in
+            an image that leaves the bench.
+
+    config GNSS_TEST_HANG_S
+        int "TEST ONLY: hang the GNSS UART task this many seconds after it starts (0 = never)"
+        default 0
+        help
+            For proving the black box on the bench (components/supervisor/blackbox.c):
+            the gnss_uart task stops feeding the task watchdog, which then resets
+            the ESP (panic). The next boot's black-box record must name gnss_uart.
+            Never set it in an image that leaves the bench.
+
 endmenu

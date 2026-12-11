@@ -37,6 +37,7 @@
 
 #include "app_version.h"
 #include "ota_update.h"
+#include "power_save.h"
 
 #define OTA_REQUEST_QUEUE_LENGTH 1
 #define OTA_WORKER_TASK_STACK_SIZE 7168
@@ -145,8 +146,9 @@ static bool ota_sha256_header_parse(httpd_req_t *req, uint8_t output[OTA_SHA256_
  * While a new image is unconfirmed, a starved task watchdog resets the chip
  * instead of only printing a warning. A reset before confirmation is a
  * rollback, so an image that hangs a core (and with it the confirmation timer)
- * cannot leave the device stuck until someone power-cycles it. Confirmation
- * restores the normal warn-only behavior.
+ * cannot leave the device stuck until someone power-cycles it. Since the
+ * reset controller (components/supervisor) the panic also stays on after the
+ * confirmation: supervisor_start() turns it on at every boot.
  */
 static void ota_task_wdt_panic_set(bool panic)
 {
@@ -220,9 +222,14 @@ static esp_err_t ota_request_queue(httpd_req_t *req,
 		return ESP_ERR_NOT_FINISHED;
 	}
 
-	esp_err_t err = httpd_req_async_handler_begin(req, &copy);
-	if (err != ESP_OK) {
-		xSemaphoreGive(s_ota_worker_ready);
+    if (!power_save_ota_begin()) {
+        xSemaphoreGive(s_ota_worker_ready);
+        return ESP_ERR_INVALID_STATE;
+    }
+    esp_err_t err = httpd_req_async_handler_begin(req, &copy);
+    if (err != ESP_OK) {
+        power_save_ota_end();
+        xSemaphoreGive(s_ota_worker_ready);
 		return err;
 	}
 
@@ -232,8 +239,9 @@ static esp_err_t ota_request_queue(httpd_req_t *req,
 	};
 	memcpy(async_req.expected_sha256, expected_sha256, sizeof(async_req.expected_sha256));
 
-	if (xQueueSend(s_ota_request_queue, &async_req, 0) != pdTRUE) {
-		xSemaphoreGive(s_ota_worker_ready);
+    if (xQueueSend(s_ota_request_queue, &async_req, 0) != pdTRUE) {
+        power_save_ota_end();
+        xSemaphoreGive(s_ota_worker_ready);
 		httpd_req_async_handler_complete(copy);
 		return ESP_FAIL;
 	}
@@ -340,7 +348,7 @@ static esp_err_t ota_confirm_post_handler(httpd_req_t *req)
 
 	ota_confirmation_pending_set(false);
 	xTimerStop(s_confirmation_timer, 0);
-	ota_task_wdt_panic_set(false);
+	/* The task watchdog stays in panic mode: the reset controller (supervisor_start) wants it so. */
 	ESP_LOGI(TAG, "running firmware confirmed");
 	return ota_send_text(req, NULL, "running firmware confirmed\n");
 }
@@ -361,9 +369,13 @@ static esp_err_t ota_rollback_post_handler(httpd_req_t *req)
 		return ota_send_text(req, "409 Conflict", "no older bootable OTA image is available\n");
 	}
 
-	const esp_err_t err = esp_ota_mark_app_invalid_rollback();
+    if (!power_save_ota_begin()) {
+        return ota_send_text(req, "409 Conflict", "sleep or update already in progress\n");
+    }
+    const esp_err_t err = esp_ota_mark_app_invalid_rollback();
 	if (err != ESP_OK) {
-		ESP_LOGE(TAG, "failed to select rollback firmware: %s", esp_err_to_name(err));
+        power_save_ota_end();
+        ESP_LOGE(TAG, "failed to select rollback firmware: %s", esp_err_to_name(err));
 		return ota_send_text(req, "500 Internal Server Error", "failed to select rollback firmware\n");
 	}
 
@@ -543,9 +555,12 @@ static void ota_worker_task(void *arg)
 			ESP_LOGW(TAG, "OTA worker failed to complete async request");
 		}
 
-		if (restart_required) {
-			ota_restart_schedule();
-		} else if (result != ESP_OK && socket_fd >= 0) {
+        if (restart_required) {
+            ota_restart_schedule(); /* hold remains until the restart */
+        } else {
+            power_save_ota_end();
+        }
+        if (!restart_required && result != ESP_OK && socket_fd >= 0) {
 			/*
 			 * A failed upload may leave unread body bytes in the TCP stream.
 			 * Close that session so they cannot be parsed as another request.
@@ -628,4 +643,9 @@ esp_err_t ota_update_start_task(void)
 						    tskNO_AFFINITY);
 
 	return created == pdPASS ? ESP_OK : ESP_ERR_NO_MEM;
+}
+
+bool ota_update_confirmation_pending(void)
+{
+    return ota_confirmation_pending_get();
 }

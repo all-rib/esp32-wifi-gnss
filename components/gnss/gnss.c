@@ -25,6 +25,7 @@
 #include "driver/gpio.h"
 #include "driver/uart.h"
 #include "esp_log.h"
+#include "esp_task_wdt.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
@@ -35,7 +36,15 @@
 
 #include "gnss.h"
 #include "gnss_m10.h"
+#include "reset_ctl.h"
+#include "test_hooks.h"
 #include "ubx.h"
+#if CONFIG_GNSS_FUSION
+#include "gnss_fusion.h"
+#endif
+#if CONFIG_GNSS_FUSION_CONSOLE_ECHO
+#include <stdio.h>
+#endif
 
 #define UART2_PORT UART_NUM_1
 #define UART2_TX_PIN GPIO_NUM_17
@@ -160,6 +169,9 @@ typedef struct {
 	uint8_t rmc[GNSS_NMEA_MAX_SENTENCE_LEN];
 	int hdop_milli;
 	uint32_t input_epoch;
+#if CONFIG_GNSS_FUSION
+	int64_t rx_us; /* when the pair completed (its epoch): fallback epoch for the fusion rewrite */
+#endif
 } gnss_candidate_t;
 
 typedef struct {
@@ -171,6 +183,11 @@ typedef struct {
 	uint8_t pending_gga[GNSS_NMEA_MAX_SENTENCE_LEN];
 	int pending_gga_hdop_milli;
 	bool pending_gga_has_fix;
+	bool pending_gga_dropped; /* failed the HDOP gate: its RMC is consumed, not paired */
+	/* The M10 sends RMC before GGA in each epoch: an RMC waits here for its GGA. */
+	bool has_pending_rmc;
+	uint16_t pending_rmc_len;
+	uint8_t pending_rmc[GNSS_NMEA_MAX_SENTENCE_LEN];
 } nmea_parser_state_t;
 
 typedef enum {
@@ -220,6 +237,8 @@ static volatile uint32_t s_uart2_baud;
 typedef enum {
 	GNSS_CFG_REQUEST_BOOT,  /* Apply the stored set after the baud lock. */
 	GNSS_CFG_REQUEST_APPLY, /* Apply the stored set after an HTTP change. */
+	GNSS_CFG_REQUEST_BACKUP,
+	GNSS_CFG_REQUEST_WAKE,
 	GNSS_CFG_REQUEST_READ,  /* Read every key for GET /gnss/settings; writes nothing. */
 } gnss_cfg_request_type_t;
 
@@ -232,6 +251,8 @@ static SemaphoreHandle_t s_cfg_done;
 /* Guards the status fields below and the busy flag. */
 static SemaphoreHandle_t s_cfg_mutex;
 static bool s_cfg_busy;
+static bool s_power_busy, s_power_asleep;
+static esp_err_t s_power_result;
 static bool s_cfg_link_ready;
 /* Nothing has answered before the first configuration pass completes. */
 static gnss_module_state_t s_module_state = GNSS_MODULE_NOT_RESPONDING;
@@ -258,6 +279,22 @@ static uint32_t s_fix_total;
 static uint32_t s_fix_snapshots[GNSS_FIX_RATE_WINDOW_S + 1];
 static uint32_t s_fix_snapshot_index;
 static TimerHandle_t s_fix_rate_timer;
+/* gnss_stack_start_tasks() ran: off at boot after a crash loop (reset_ctl), until the retry. */
+static volatile bool s_tasks_started;
+/*
+ * The looping GNSS tasks are on the task watchdog (reset_ctl counts its reset as a crash). Their
+ * waits for work are cut into GNSS_WDT_WAIT_MS slices; the configuration task also feeds it from
+ * the M10 I/O callbacks, since one configuration pass can take longer than the watchdog timeout.
+ */
+#define GNSS_WDT_WAIT_MS 1000
+static TaskHandle_t s_cfg_task;
+
+static void cfg_wdt_feed(void)
+{
+	if (s_cfg_task && xTaskGetCurrentTaskHandle() == s_cfg_task) {
+		esp_task_wdt_reset();
+	}
+}
 
 static inline int hex_digit_value(uint8_t digit)
 {
@@ -504,6 +541,61 @@ static bool nmea_field_starts_with(const uint8_t *sentence, int len, int field_n
 	       field_len > 0 && field[0] == expected;
 }
 
+/*
+ * True if two sentences carry the same UTC time (field 1, byte for byte; both empty counts as the
+ * same, as a receiver without time yet sends both empty). GGA and RMC pair only within one epoch.
+ */
+static bool nmea_same_time(const uint8_t *a, int a_len, const uint8_t *b, int b_len)
+{
+	const uint8_t *fa = NULL, *fb = NULL;
+	int la = 0, lb = 0;
+
+	/* nmea_get_field_range() is false for an empty field: that reads as "no time" (length 0). */
+	if (!nmea_get_field_range(a, a_len, 1, &fa, &la)) {
+		la = 0;
+	}
+	if (!nmea_get_field_range(b, b_len, 1, &fb, &lb)) {
+		lb = 0;
+	}
+	return la == lb && (la == 0 || memcmp(fa, fb, (size_t)la) == 0);
+}
+
+/* Hands one GGA+RMC pair of the same epoch to the filter task (GGA first, as published). */
+static void nmea_pair_emit(const uint8_t *gga, uint16_t gga_len, int hdop_milli, bool gga_has_fix,
+			   const uint8_t *rmc, uint16_t rmc_len)
+{
+	/*
+	 * RMC field 2 is the status: 'A' valid, 'V' warning (no usable fix). Only
+	 * a pair where both GGA and RMC report a fix counts as one; anything else
+	 * is still forwarded as a no-fix pair (see the GGA quality gate).
+	 */
+	const bool pair_has_fix = gga_has_fix && nmea_field_starts_with(rmc, rmc_len, 2, 'A');
+
+	gnss_candidate_t candidate = {
+		.gga_len = gga_len,
+		.rmc_len = rmc_len,
+		.hdop_milli = hdop_milli,
+		/*
+		 * nmea_parser_feed() is always called while s_parser_mutex is held.
+		 * Capturing the source generation lets the filter discard candidates
+		 * that were queued immediately before a UART/HTTP source switch.
+		 */
+		.input_epoch = s_input_epoch,
+#if CONFIG_GNSS_FUSION
+		.rx_us = esp_timer_get_time(),
+#endif
+	};
+	memcpy(candidate.gga, gga, candidate.gga_len);
+	memcpy(candidate.rmc, rmc, candidate.rmc_len);
+	/* Count the physical receiver's fixes before a selection window can discard any. */
+	if (pair_has_fix && !s_input_override_active) {
+		portENTER_CRITICAL(&s_fix_rate_lock);
+		s_fix_total++;
+		portEXIT_CRITICAL(&s_fix_rate_lock);
+	}
+	gnss_candidate_send(&candidate);
+}
+
 static void nmea_parser_complete_sentence(nmea_parser_state_t *state)
 {
 	int hdop_milli = 0;
@@ -537,8 +629,34 @@ static void nmea_parser_complete_sentence(nmea_parser_state_t *state)
 				     quality_len == 1 && quality[0] >= '1' && quality[0] <= '8';
 		if (CONFIG_GNSS_MAX_HDOP_TENTHS > 0 && has_fix &&
 		    hdop_milli > CONFIG_GNSS_MAX_HDOP_TENTHS * 100) {
+			/* The whole epoch goes: its RMC (waiting, or still to come) is never paired. */
+			if (state->has_pending_rmc &&
+			    nmea_same_time(state->sentence, state->sentence_len,
+					   state->pending_rmc, state->pending_rmc_len)) {
+				state->has_pending_rmc = false;
+				state->has_pending_gga = false;
+				state->pending_gga_len = 0;
+				return;
+			}
+			memcpy(state->pending_gga, state->sentence, (size_t)state->sentence_len);
+			state->pending_gga_len = state->sentence_len;
+			state->pending_gga_dropped = true;
+			state->has_pending_gga = true;
+			return;
+		}
+
+		/*
+		 * The M10 sends RMC first: its RMC of this epoch is already waiting.
+		 * (Pairing a GGA with the NEXT RMC, as before 2026-12-09, mixed two
+		 * epochs 0.1 s apart in every pair and published each one an epoch late.)
+		 */
+		if (state->has_pending_rmc &&
+		    nmea_same_time(state->sentence, state->sentence_len,
+				   state->pending_rmc, state->pending_rmc_len)) {
+			nmea_pair_emit(state->sentence, state->sentence_len, hdop_milli, has_fix,
+				       state->pending_rmc, state->pending_rmc_len);
+			state->has_pending_rmc = false;
 			state->has_pending_gga = false;
-			state->pending_gga_len = 0;
 			return;
 		}
 
@@ -546,51 +664,39 @@ static void nmea_parser_complete_sentence(nmea_parser_state_t *state)
 		state->pending_gga_len = state->sentence_len;
 		state->pending_gga_hdop_milli = hdop_milli;
 		state->pending_gga_has_fix = has_fix;
+		state->pending_gga_dropped = false;
 		state->has_pending_gga = true;
 		return;
 	}
 
-	/*
-	 * The following RMC completes the candidate. Keeping both original lines
-	 * allows the HTTP stream to output bytes without reformatting NMEA.
-	 */
 	if (state->sentence_len < NMEA_PREFIX_LEN ||
-	    memcmp(state->sentence + NMEA_TYPE_OFFSET, "RMC", 3) != 0 ||
-	    !state->has_pending_gga) {
+	    memcmp(state->sentence + NMEA_TYPE_OFFSET, "RMC", 3) != 0) {
 		return;
 	}
 
 	/*
-	 * RMC field 2 is the status: 'A' valid, 'V' warning (no usable fix). Only
-	 * a pair where both GGA and RMC report a fix counts as one; anything else
-	 * is still forwarded as a no-fix pair (see the GGA quality gate above).
+	 * An RMC completes a pair only with the GGA of its own epoch (a receiver
+	 * that sends GGA first). Otherwise it waits for that GGA. Keeping both
+	 * original lines allows the HTTP stream to output bytes without
+	 * reformatting NMEA.
 	 */
-	const bool pair_has_fix = state->pending_gga_has_fix &&
-				  nmea_field_starts_with(state->sentence, state->sentence_len, 2, 'A');
-
-	gnss_candidate_t candidate = {
-		.gga_len = state->pending_gga_len,
-		.rmc_len = state->sentence_len,
-		.hdop_milli = state->pending_gga_hdop_milli,
-		/*
-		 * nmea_parser_feed() is always called while s_parser_mutex is held.
-		 * Capturing the source generation lets the filter discard candidates
-		 * that were queued immediately before a UART/HTTP source switch.
-		 */
-		.input_epoch = s_input_epoch,
-	};
-	memcpy(candidate.gga, state->pending_gga, candidate.gga_len);
-	memcpy(candidate.rmc, state->sentence, candidate.rmc_len);
-	/* Count the physical receiver's fixes before a selection window can discard any. */
-	if (pair_has_fix && !s_input_override_active) {
-		portENTER_CRITICAL(&s_fix_rate_lock);
-		s_fix_total++;
-		portEXIT_CRITICAL(&s_fix_rate_lock);
+	if (state->has_pending_gga &&
+	    nmea_same_time(state->pending_gga, state->pending_gga_len,
+			   state->sentence, state->sentence_len)) {
+		if (!state->pending_gga_dropped) {
+			nmea_pair_emit(state->pending_gga, state->pending_gga_len,
+				       state->pending_gga_hdop_milli, state->pending_gga_has_fix,
+				       state->sentence, state->sentence_len);
+		}
+		state->has_pending_gga = false;
+		state->pending_gga_len = 0;
+		state->has_pending_rmc = false;
+		return;
 	}
-	gnss_candidate_send(&candidate);
 
-	state->has_pending_gga = false;
-	state->pending_gga_len = 0;
+	memcpy(state->pending_rmc, state->sentence, (size_t)state->sentence_len);
+	state->pending_rmc_len = state->sentence_len;
+	state->has_pending_rmc = true;
 }
 
 static void nmea_parser_feed(nmea_parser_state_t *state, const uint8_t *data, int len)
@@ -682,6 +788,82 @@ static void link_nmea_count_feed(nmea_probe_state_t *state, const uint8_t *data,
 	}
 }
 
+/* --- Satellites (UBX-NAV-SAT, polled by GET /gnss/sats) ----------------- */
+
+static portMUX_TYPE s_sats_lock = portMUX_INITIALIZER_UNLOCKED;
+static gnss_sats_t s_sats;
+static int64_t s_sats_rx_us;
+static volatile uint32_t s_sats_replies;
+
+/* Called from the UART task with a complete NAV-SAT payload (layout: IFD UBX-NAV-SAT). */
+static void gnss_nav_sat_store(const uint8_t *p, uint16_t len)
+{
+	if (len < 8 || p[4] != 0x01) {
+		return;
+	}
+	const uint8_t count = p[5];
+	if (count > GNSS_SATS_MAX || len != 8u + 12u * count) {
+		return;
+	}
+
+	portENTER_CRITICAL(&s_sats_lock);
+	s_sats.itow_ms = (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+	s_sats.count = count;
+	for (uint8_t i = 0; i < count; i++) {
+		const uint8_t *s = p + 8 + 12 * i;
+		gnss_sat_t *out = &s_sats.sat[i];
+		out->gnss_id = s[0];
+		out->sv_id = s[1];
+		out->cno = s[2];
+		out->elev = (int8_t)s[3];
+		out->azim = (int16_t)((uint16_t)s[4] | (uint16_t)s[5] << 8);
+		out->quality = s[8] & 0x07;
+		out->used = (s[8] & 0x08) != 0;
+	}
+	s_sats_rx_us = esp_timer_get_time();
+	s_sats_replies++;
+	portEXIT_CRITICAL(&s_sats_lock);
+}
+
+esp_err_t gnss_sats_read(gnss_sats_t *sats, TickType_t timeout)
+{
+	uint8_t frame[UBX_FRAME_OVERHEAD];
+	const size_t n = ubx_frame_encode(frame, sizeof frame, 0x01, 0x35, NULL, 0);
+	const uint32_t before = s_sats_replies;
+
+	/*
+	 * The poll is written with s_cfg_mutex held: a power request cannot slip in between the
+	 * check and the write, so a module in backup (which wakes on UART input) is never woken.
+	 */
+	xSemaphoreTake(s_cfg_mutex, portMAX_DELAY);
+	if (!s_cfg_link_ready || s_cfg_busy || s_power_busy || s_power_asleep || n == 0) {
+		xSemaphoreGive(s_cfg_mutex);
+		return ESP_ERR_INVALID_STATE;
+	}
+	xSemaphoreTake(s_uart2_access, portMAX_DELAY);
+	const bool written = uart_write_bytes(UART2_PORT, (const char *)frame, n) == (int)n;
+	xSemaphoreGive(s_uart2_access);
+	xSemaphoreGive(s_cfg_mutex);
+	if (!written) {
+		return ESP_FAIL;
+	}
+
+	const TickType_t start = xTaskGetTickCount();
+	while (s_sats_replies == before) {
+		if (xTaskGetTickCount() - start >= timeout) {
+			return ESP_ERR_TIMEOUT;
+		}
+		vTaskDelay(pdMS_TO_TICKS(20));
+	}
+
+	portENTER_CRITICAL(&s_sats_lock);
+	*sats = s_sats;
+	const int64_t rx_us = s_sats_rx_us;
+	portEXIT_CRITICAL(&s_sats_lock);
+	sats->age_ms = (uint32_t)((esp_timer_get_time() - rx_us) / 1000);
+	return ESP_OK;
+}
+
 static void gnss_uart_input_feed(const uint8_t *data, int len)
 {
 	uint8_t nmea[UART_READ_CHUNK_SIZE];
@@ -703,6 +885,16 @@ static void gnss_uart_input_feed(const uint8_t *data, int len)
 			    s_ubx_rx.frame.cls == UBX_CLASS_CFG)) {
 			xQueueSend(s_ubx_frame_queue, &s_ubx_rx.frame, 0);
 		}
+		else if (rx == UBX_RX_FRAME && s_ubx_rx.frame.cls == 0x01 && s_ubx_rx.frame.id == 0x35) {
+			/* UBX-NAV-SAT: the reply to a GET /gnss/sats poll */
+			gnss_nav_sat_store(s_ubx_rx.frame.payload, s_ubx_rx.frame.len);
+		}
+#if CONFIG_GNSS_FUSION
+		else if (rx == UBX_RX_FRAME && s_ubx_rx.frame.cls == 0x01 && s_ubx_rx.frame.id == 0x07) {
+			/* UBX-NAV-PVT: the fusion's GNSS input (the module sends it only with an IMU found) */
+			gnss_fusion_nav_pvt(s_ubx_rx.frame.payload, s_ubx_rx.frame.len);
+		}
+#endif
 	}
 
 	link_nmea_count_feed(&s_link_probe, nmea, nmea_len);
@@ -779,7 +971,23 @@ static void gnss_uart_task(void *arg)
 {
 	uint8_t buffer[UART_READ_CHUNK_SIZE];
 
+	ESP_ERROR_CHECK(esp_task_wdt_add(NULL));
+	const int64_t started_us = esp_timer_get_time(); /* the GNSS part starts with this task */
+#if CONFIG_GNSS_TEST_HANG_S > 0
+	const int64_t hang_at_us = esp_timer_get_time() + (int64_t)CONFIG_GNSS_TEST_HANG_S * 1000000;
+#endif
 	while (true) {
+		esp_task_wdt_reset();
+		test_hooks_point(TH_TASK_GNSS_UART, RP_PART_GNSS,
+				 (uint32_t)((esp_timer_get_time() - started_us) / 1000000));
+#if CONFIG_GNSS_TEST_HANG_S > 0
+		if (esp_timer_get_time() >= hang_at_us) {
+			ESP_LOGE(TAG, "test hang (CONFIG_GNSS_TEST_HANG_S): gnss_uart stops feeding the task watchdog");
+			for (;;) {
+				vTaskDelay(pdMS_TO_TICKS(1000));
+			}
+		}
+#endif
 		xSemaphoreTake(s_uart2_access, portMAX_DELAY);
 		const int read_len = uart_read_bytes(UART2_PORT,
 						    buffer,
@@ -803,6 +1011,13 @@ static void gnss_init_task(void *arg)
 	 * UART2 until a checksum-valid NMEA sentence proves the active baud rate.
 	 */
 	setup_uart2();
+#if CONFIG_POWER_SAVE
+    /* The receiver remains in backup across an ESP reset, including a motion wake.
+     * Any RX activity wakes it before the passive baud scan starts. */
+    const uint8_t wake_bytes[] = { 0xff, 0xff, 0xff, 0xff };
+    uart_write_bytes(UART2_PORT, wake_bytes, sizeof wake_bytes);
+    uart_wait_tx_done(UART2_PORT, pdMS_TO_TICKS(100));
+#endif
 	xSemaphoreTake(s_parser_mutex, portMAX_DELAY);
 	memset(&s_parser_state, 0, sizeof(s_parser_state));
 	xSemaphoreGive(s_parser_mutex);
@@ -892,6 +1107,7 @@ static bool m10_io_write(void *ctx, const uint8_t *data, size_t len)
 {
 	/* Replies to an earlier request must not be mistaken for this one's. */
 	xQueueReset(s_ubx_frame_queue);
+	cfg_wdt_feed();
 
 	xSemaphoreTake(s_uart2_access, portMAX_DELAY);
 	const int written = uart_write_bytes(UART2_PORT, (const char *)data, len);
@@ -903,6 +1119,7 @@ static bool m10_io_write(void *ctx, const uint8_t *data, size_t len)
 
 static bool m10_io_read_frame(void *ctx, ubx_frame_t *frame, uint32_t timeout_ms)
 {
+	cfg_wdt_feed(); /* a timeout is at most ACK_TIMEOUT_MS (gnss_m10.c) */
 	return xQueueReceive(s_ubx_frame_queue, frame, pdMS_TO_TICKS(timeout_ms)) == pdTRUE;
 }
 
@@ -928,6 +1145,7 @@ static uint32_t m10_io_get_baud(void *ctx)
 
 static uint32_t m10_io_now_ms(void *ctx)
 {
+	cfg_wdt_feed(); /* called in every wait loop of gnss_m10.c */
 	return (uint32_t)(esp_timer_get_time() / 1000);
 }
 
@@ -1079,6 +1297,37 @@ static const char *gnss_cfg_request_name(gnss_cfg_request_type_t type)
 	}
 }
 
+#if CONFIG_GNSS_FUSION
+/* Sets CFG-MSGOUT-UBX_NAV_PVT_UART1 to every epoch in a desired set (the fusion's input). */
+static void gnss_nav_pvt_force(uint32_t *values)
+{
+	size_t count;
+	const gnss_m10_setting_t *settings = gnss_m10_settings(&count);
+
+	for (size_t i = 0; i < count; i++) {
+		if (settings[i].key == 0x20910007u) {
+			values[i] = 1;
+		}
+	}
+}
+
+/*
+ * The fusion task found an IMU (its probe runs in parallel with the baud scan). If the boot
+ * configuration already ran, run it again so the module starts sending NAV-PVT; otherwise
+ * the boot pass, still to come, includes it.
+ */
+static void gnss_fusion_imu_found(void)
+{
+	xSemaphoreTake(s_cfg_mutex, portMAX_DELAY);
+	const bool ready = s_cfg_link_ready;
+	xSemaphoreGive(s_cfg_mutex);
+	if (ready) {
+		const gnss_cfg_request_t request = { .type = GNSS_CFG_REQUEST_BOOT };
+		xQueueSend(s_cfg_request_queue, &request, pdMS_TO_TICKS(1000));
+	}
+}
+#endif
+
 static void gnss_cfg_task(void *arg)
 {
 	gnss_cfg_request_t request;
@@ -1086,11 +1335,56 @@ static void gnss_cfg_task(void *arg)
 	static uint32_t desired[GNSS_M10_MAX_SETTINGS];
 	static gnss_m10_report_t report;
 
+	s_cfg_task = xTaskGetCurrentTaskHandle();
+	ESP_ERROR_CHECK(esp_task_wdt_add(NULL));
 	for (;;) {
-		xQueueReceive(s_cfg_request_queue, &request, portMAX_DELAY);
+		esp_task_wdt_reset();
+		if (xQueueReceive(s_cfg_request_queue, &request, pdMS_TO_TICKS(GNSS_WDT_WAIT_MS)) != pdTRUE) {
+			continue;
+		}
 
-		xSemaphoreTake(s_cfg_mutex, portMAX_DELAY);
-		memcpy(desired, s_desired, sizeof(desired));
+        if (request.type == GNSS_CFG_REQUEST_BACKUP) {
+            uint8_t payload[16] = {0}, frame[UBX_FRAME_OVERHEAD + 16];
+            payload[8] = 0x06; /* RXM-PMREQ: backup + force; not CFG-OTP */
+            payload[12] = 0x08; /* wake on UART RX */
+            const size_t n = ubx_frame_encode(frame, sizeof frame, 0x02, 0x41, payload, sizeof payload);
+            const esp_err_t result = n && m10_io_write(NULL, frame, n) ? ESP_OK : ESP_FAIL;
+            xSemaphoreTake(s_cfg_mutex, portMAX_DELAY);
+            s_power_asleep = result == ESP_OK;
+            s_power_result = result;
+            s_power_busy = s_cfg_busy = false;
+            xSemaphoreGive(s_cfg_mutex);
+            ESP_LOGI(TAG, "power: M10 backup %s", esp_err_to_name(result));
+            continue;
+        }
+        if (request.type == GNSS_CFG_REQUEST_WAKE) {
+            const uint8_t wake[16] = { [0 ... 15] = 0xff };
+            const bool ok = m10_io_write(NULL, wake, sizeof wake);
+            vTaskDelay(pdMS_TO_TICKS(100));
+            xSemaphoreTake(s_cfg_mutex, portMAX_DELAY);
+            s_power_asleep = false;
+            xSemaphoreGive(s_cfg_mutex);
+            if (!ok) {
+                xSemaphoreTake(s_cfg_mutex, portMAX_DELAY);
+                s_power_result = ESP_FAIL;
+                s_power_busy = s_cfg_busy = false;
+                xSemaphoreGive(s_cfg_mutex);
+                continue;
+            }
+        }
+        xSemaphoreTake(s_cfg_mutex, portMAX_DELAY);
+        if (s_power_asleep) {
+            /* A late boot request must never wake an intentionally sleeping module. */
+            xSemaphoreGive(s_cfg_mutex);
+            continue;
+        }
+        memcpy(desired, s_desired, sizeof(desired));
+#if CONFIG_GNSS_FUSION
+		/* The fusion needs UBX-NAV-PVT; the stored (tablet) set is left as it is. */
+		if (gnss_fusion_active()) {
+			gnss_nav_pvt_force(desired);
+		}
+#endif
 		/* Every pass is busy, the boot pass too: HTTP requests meanwhile get 409. */
 		s_cfg_busy = true;
 		if (request.type != GNSS_CFG_REQUEST_READ) {
@@ -1150,11 +1444,15 @@ static void gnss_cfg_task(void *arg)
 		if (report.rate_meas_ms > 0 && report.rate_nav > 0) {
 			s_rate_hz = 1000u / ((uint32_t)report.rate_meas_ms * report.rate_nav);
 		}
-		s_last_report = report;
-		s_cfg_busy = false;
+        s_last_report = report;
+        if (request.type == GNSS_CFG_REQUEST_WAKE) {
+            s_power_result = s_module_state == GNSS_MODULE_OK ? ESP_OK : ESP_FAIL;
+            s_power_busy = false;
+        }
+        s_cfg_busy = false;
 		xSemaphoreGive(s_cfg_mutex);
 
-		if (request.type != GNSS_CFG_REQUEST_BOOT) {
+		if (request.type == GNSS_CFG_REQUEST_READ || request.type == GNSS_CFG_REQUEST_APPLY) {
 			xSemaphoreGive(s_cfg_done);
 		}
 	}
@@ -1206,8 +1504,8 @@ void gnss_config_status_get(gnss_config_status_t *status)
 static bool gnss_cfg_claim(void)
 {
 	xSemaphoreTake(s_cfg_mutex, portMAX_DELAY);
-	const bool claimed = !s_cfg_busy;
-	s_cfg_busy = true;
+	const bool claimed = !s_cfg_busy && !s_power_asleep;
+	if (claimed) { s_cfg_busy = true; }
 	xSemaphoreGive(s_cfg_mutex);
 	return claimed;
 }
@@ -1377,6 +1675,13 @@ static void fix_rate_timer_callback(TimerHandle_t timer)
 	s_fix_snapshots[next] = s_fix_total;
 	s_fix_snapshot_index = next;
 	portEXIT_CRITICAL(&s_fix_rate_lock);
+#if CONFIG_GNSS_TEST_CRASH_S > 0
+	static uint32_t seconds;
+	if (++seconds >= CONFIG_GNSS_TEST_CRASH_S) {
+		ESP_LOGE(TAG, "test crash (CONFIG_GNSS_TEST_CRASH_S)");
+		abort();
+	}
+#endif
 }
 
 /* Returns false for a stale candidate (queued before a source switch). */
@@ -1399,7 +1704,17 @@ static bool consider_candidate(gnss_candidate_t *best_candidate,
 		*has_best_candidate = false;
 	}
 
-	if (!*has_best_candidate || candidate->hdop_milli < best_candidate->hdop_milli) {
+#if CONFIG_GNSS_FUSION
+	/*
+	 * With the fusion on, the newest pair is published (rewritten with the filter's output):
+	 * an older, lower-HDOP pair would be further behind the filter than it can look back.
+	 */
+	const bool take = !*has_best_candidate || gnss_fusion_active() ||
+			  candidate->hdop_milli < best_candidate->hdop_milli;
+#else
+	const bool take = !*has_best_candidate || candidate->hdop_milli < best_candidate->hdop_milli;
+#endif
+	if (take) {
 		*best_candidate = *candidate;
 		*has_best_candidate = true;
 	}
@@ -1424,6 +1739,12 @@ static void publish_best_candidate(const gnss_candidate_t *best_candidate,
 		return;
 	}
 
+#if CONFIG_GNSS_FUSION
+	gnss_candidate_t fused = *best_candidate;
+	gnss_fusion_rewrite(fused.gga, &fused.gga_len, fused.rmc, &fused.rmc_len,
+			    GNSS_NMEA_MAX_SENTENCE_LEN, fused.rx_us);
+	best_candidate = &fused;
+#endif
 	gnss_publication_t publication = {
 		.sequence = (*next_sequence)++,
 		.len = best_candidate->gga_len + best_candidate->rmc_len,
@@ -1433,6 +1754,10 @@ static void publish_best_candidate(const gnss_candidate_t *best_candidate,
 	memcpy(publication.data + best_candidate->gga_len,
 	       best_candidate->rmc,
 	       best_candidate->rmc_len);
+#if CONFIG_GNSS_FUSION_CONSOLE_ECHO
+	/* bench and car tests over USB: the /stream pair on the console too */
+	printf("%.*s", (int)publication.len, (const char *)publication.data);
+#endif
 
 	/*
 	 * The queue length is intentionally one. If HTTP dispatch is momentarily
@@ -1458,9 +1783,14 @@ static void gnss_filter_task(void *arg)
 	uint32_t group_epoch = 0;
 #endif
 
+	ESP_ERROR_CHECK(esp_task_wdt_add(NULL));
 	while (true) {
+		esp_task_wdt_reset();
 		QueueSetMemberHandle_t ready = xQueueSelectFromSet(s_filter_queue_set,
-								   portMAX_DELAY);
+								   pdMS_TO_TICKS(GNSS_WDT_WAIT_MS));
+		if (ready == NULL) {
+			continue;
+		}
 
 		if (ready == s_candidate_queue) {
 			gnss_candidate_t candidate;
@@ -1705,8 +2035,29 @@ static void uart1_probe_task(void *arg)
 	vTaskDelete(NULL);
 }
 
+uint32_t gnss_link_sentences(void)
+{
+	return s_link_nmea_count;
+}
+
+esp_err_t gnss_start_fusion(void)
+{
+#if CONFIG_GNSS_FUSION
+	/* Probes the IMU in the background; nothing changes for /stream until one answers. */
+	return gnss_fusion_start(gnss_fusion_imu_found);
+#else
+	return ESP_OK;
+#endif
+}
+
 esp_err_t gnss_stack_start_tasks(void)
 {
+	if (s_tasks_started) {
+		return ESP_OK;
+	}
+	s_tasks_started = true;
+	reset_ctl_running(RP_PART_GNSS, true);
+	ESP_ERROR_CHECK(gnss_start_fusion());
 	BaseType_t created = xTaskCreatePinnedToCore(gnss_filter_task,
 						    "gnss_filter",
 						    GNSS_FILTER_TASK_STACK_SIZE,
@@ -1780,6 +2131,9 @@ bool gnss_publication_receive(gnss_publication_t *publication, TickType_t ticks_
 
 esp_err_t gnss_input_override_begin(void)
 {
+	if (!s_tasks_started) {
+		return ESP_ERR_INVALID_STATE; /* safe mode: no filter task to flush the upload */
+	}
 	xSemaphoreTake(s_parser_mutex, portMAX_DELAY);
 
 	if (s_input_override_active) {
@@ -1889,4 +2243,32 @@ gnss_loopback_result_t gnss_uart_loopback_test(TickType_t timeout_ticks)
 
 	xSemaphoreGive(s_uart2_access);
 	return result;
+}
+
+void gnss_power_status(gnss_power_status_t *st)
+{
+    xSemaphoreTake(s_cfg_mutex, portMAX_DELAY);
+    *st = (gnss_power_status_t){ .busy = s_power_busy, .asleep = s_power_asleep,
+        .ready = s_cfg_link_ready && !s_cfg_busy && s_module_state == GNSS_MODULE_OK,
+        .result = s_power_result, .sentences = s_link_nmea_count };
+    xSemaphoreGive(s_cfg_mutex);
+}
+
+esp_err_t gnss_power_request(bool asleep)
+{
+    xSemaphoreTake(s_cfg_mutex, portMAX_DELAY);
+    if (!s_cfg_link_ready || s_cfg_busy || uxQueueMessagesWaiting(s_cfg_request_queue)) {
+        xSemaphoreGive(s_cfg_mutex);
+        return ESP_ERR_INVALID_STATE;
+    }
+    s_power_busy = s_cfg_busy = true;
+    s_power_result = ESP_ERR_NOT_FINISHED;
+    const gnss_cfg_request_t q = { .type = asleep ? GNSS_CFG_REQUEST_BACKUP : GNSS_CFG_REQUEST_WAKE };
+    if (xQueueSend(s_cfg_request_queue, &q, 0) != pdTRUE) {
+        s_power_busy = s_cfg_busy = false;
+        xSemaphoreGive(s_cfg_mutex);
+        return ESP_ERR_TIMEOUT;
+    }
+    xSemaphoreGive(s_cfg_mutex);
+    return ESP_OK;
 }

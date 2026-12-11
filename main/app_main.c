@@ -19,11 +19,18 @@
 #include "sdkconfig.h"
 
 #include "app_version.h"
+#include "blackbox.h"
 #include "generic_task.h"
 #include "gnss.h"
+#if CONFIG_GNSS_FUSION
+#include "gnss_fusion.h"
+#endif
 #include "http_stream.h"
 #include "log_stream.h"
 #include "ota_update.h"
+#include "reset_ctl.h"
+#include "supervisor.h"
+#include "power_save.h"
 #include "wifi_ap.h"
 
 #ifdef GNSS_SERIAL_SELFTEST
@@ -31,6 +38,23 @@ void gnss_serial_selftest_start(void);
 #endif
 
 static const char *TAG = "app_main";
+
+/* Parts the antenna can run without (reset_ctl): the GNSS tasks, and the fusion when built. */
+#if CONFIG_GNSS_FUSION
+#define APP_PARTS (RP_PART_GNSS | RP_PART_IMU)
+#else
+#define APP_PARTS RP_PART_GNSS
+#endif
+
+/* Starts parts that were off after a crash loop, for their retry (supervisor task). */
+static void start_parts(uint8_t parts)
+{
+	if (parts & RP_PART_GNSS) {
+		ESP_ERROR_CHECK(gnss_stack_start_tasks()); /* the fusion too, when its part is on */
+	} else if (parts & RP_PART_IMU) {
+		ESP_ERROR_CHECK(gnss_start_fusion());
+	}
+}
 
 static void init_nvs(void)
 {
@@ -94,6 +118,17 @@ static void log_chip_info(void)
 	ESP_LOGI(TAG, "min free heap: %" PRIu32 " bytes", esp_get_minimum_free_heap_size());
 }
 
+/* What the black box samples once a second. */
+static const blackbox_sources_t BLACKBOX_SOURCES = {
+	.gnss_sentences = gnss_link_sentences,
+#if CONFIG_GNSS_FUSION
+	.imu_samples = gnss_fusion_imu_samples,
+	.temp_c10 = gnss_fusion_temp_c10,
+	.utc = gnss_fusion_utc,
+#endif
+	.stream_clients = generic_stream_clients,
+};
+
 void app_main(void)
 {
 	/*
@@ -114,6 +149,19 @@ void app_main(void)
 	init_nvs();
 
 	/*
+	 * Right after NVS, before any part starts: after a crash loop the reset
+	 * controller keeps the GNSS and/or fusion off, so the AP, HTTP, OTA and
+	 * /log below stay reachable whatever those parts do.
+	 */
+	reset_ctl_boot(APP_PARTS);
+	reset_ctl_set_starter(start_parts);
+	/* Right after: how the last boot ended (crash, watchdog, brownout, power cut) and the
+	 * antenna's state just before, to the log and to flash; then this boot's recording starts. */
+	blackbox_boot();
+	blackbox_set_sources(&BLACKBOX_SOURCES);
+	power_save_init();
+
+	/*
 	 * Start the LED indicator early so its five-blink startup sequence runs while
 	 * the remaining stacks initialize. The GNSS init task performs UART setup and
 	 * baud scan later so a disconnected device cannot delay Wi-Fi or HTTP.
@@ -130,14 +178,18 @@ void app_main(void)
 	 * booted OTA image may be awaiting explicit remote confirmation.
 	 */
 	ESP_ERROR_CHECK(ota_update_start_task());
-	ESP_ERROR_CHECK(gnss_stack_start_tasks());
+	if (reset_ctl_part_on(RP_PART_GNSS)) {
+		ESP_ERROR_CHECK(gnss_stack_start_tasks());
+	}
 	ESP_ERROR_CHECK(http_stream_start_tasks());
 	ESP_ERROR_CHECK(log_stream_start_task());
+	ESP_ERROR_CHECK(supervisor_start());
 
 	log_chip_info();
 
 	/* Mirrors the *_start_task calls above; update both together. */
-	ESP_LOGI(TAG, "tasks: led,ota,gnss,http_stream,log_stream");
+	ESP_LOGI(TAG, "tasks: led,ota,%shttp_stream,log_stream,supervisor",
+		 reset_ctl_part_on(RP_PART_GNSS) ? "gnss," : "");
 
 	uint8_t mac[6];
 	ESP_ERROR_CHECK(esp_efuse_mac_get_default(mac));

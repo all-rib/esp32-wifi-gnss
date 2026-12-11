@@ -54,6 +54,14 @@ void generic_led_client_connected(void)
 	generic_led_wake_task();
 }
 
+uint32_t generic_stream_clients(void)
+{
+	taskENTER_CRITICAL(&s_led_lock);
+	const uint32_t n = s_connected_client_count;
+	taskEXIT_CRITICAL(&s_led_lock);
+	return n;
+}
+
 void generic_led_client_disconnected(void)
 {
 	taskENTER_CRITICAL(&s_led_lock);

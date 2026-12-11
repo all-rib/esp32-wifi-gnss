@@ -1,0 +1,57 @@
+menu "GNSS + IMU fusion"
+
+    config GNSS_FUSION
+        bool "Fuse an IMU with the GNSS fixes (experimental)"
+        default n
+        help
+            Probes an IMU on I2C at boot. When one answers, the module also sends
+            UBX-NAV-PVT, a Kalman filter (components/fusion) combines both, and
+            /stream carries the filter's position, speed and course in the same
+            GGA/RMC pairs: GGA quality 6 / RMC mode E while it bridges a GNSS gap.
+            No IMU answering: /stream is exactly the receiver's NMEA, as without
+            this option. Off: none of this is built.
+
+    choice GNSS_FUSION_IMU
+        prompt "IMU"
+        depends on GNSS_FUSION
+        default GNSS_FUSION_IMU_BNO055
+        help
+            Only the chosen driver is built.
+
+        config GNSS_FUSION_IMU_BNO055
+            bool "BNO055 (0x28), polled at 100 Hz"
+
+        config GNSS_FUSION_IMU_MPU6050
+            bool "MPU-6050 (0x68), FIFO at 200 Hz"
+    endchoice
+
+    config GNSS_FUSION_I2C_SDA
+        int "IMU I2C SDA GPIO"
+        depends on GNSS_FUSION
+        default 22
+
+    config GNSS_FUSION_I2C_SCL
+        int "IMU I2C SCL GPIO"
+        depends on GNSS_FUSION
+        default 21
+
+    config GNSS_FUSION_CONSOLE_ECHO
+        bool "Also write the /stream sentences to the console"
+        depends on GNSS_FUSION
+        default n
+        help
+            For bench and car tests over USB: every published GGA/RMC pair is
+            printed on the console too (tools that record two antennas read it).
+
+    config GNSS_FUSION_TEST_CRASH_S
+        int "TEST ONLY: crash this many seconds after the first fused pair (0 = never)"
+        depends on GNSS_FUSION
+        default 0
+        help
+            For proving the safe mode on the bench: the firmware aborts this long
+            after it first sent a fused pair. After two such resets the fusion stays
+            off at boot and /stream is the receiver's NMEA; the reset controller
+            (components/supervisor) tries it again after 10 min of uptime. Never
+            set it in an image that leaves the bench.
+
+endmenu

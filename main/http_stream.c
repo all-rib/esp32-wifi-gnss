@@ -16,6 +16,7 @@
  */
 
 #include <stdbool.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
@@ -34,6 +35,9 @@
 #include "lwip/tcp.h"
 
 #include "app_version.h"
+#include "blackbox.h"
+#include "power_save.h"
+#include "test_hooks.h"
 #include "generic_task.h"
 #include "gnss.h"
 #include "http_stream.h"
@@ -55,6 +59,12 @@
 #define HTTP_STREAM_PACING_POLL_MS 20
 /* Same as the tablet's own silence timeout: past this, the link is not worth keeping. */
 #define HTTP_STREAM_STALL_CLOSE_MS 4000
+/*
+ * A new client is not sent a pair older than this. While the module sleeps (power REST) the
+ * last pair stays in memory; a client that reconnected after its silence timeout got that
+ * old fix as if it were current (2026-12-09 recording: one 15-minute-old pair every 31 s).
+ */
+#define HTTP_STREAM_STALE_MS 2000
 #define HTTP_WRITE_BUFFER_SIZE 512
 
 typedef struct {
@@ -72,6 +82,7 @@ static TaskHandle_t s_worker_handles[CONFIG_STREAM_MAX_HTTP_CLIENTS];
 static uint8_t s_worker_indexes[CONFIG_STREAM_MAX_HTTP_CLIENTS];
 static gnss_publication_t s_latest_publication;
 static bool s_has_latest_publication;
+static TickType_t s_latest_tick; /* when s_latest_publication was stored */
 
 static bool latest_publication_copy_if_new(gnss_publication_t *publication,
 					   uint32_t last_sequence)
@@ -159,6 +170,14 @@ static esp_err_t stream_response_send(httpd_req_t *req, uint8_t worker_index, co
 	 * the snapshot below remains the source of truth for the newest bytes.
 	 */
 	ulTaskNotifyTake(pdTRUE, 0);
+
+	/* Skip a stale snapshot: the client waits for the next real pair instead. */
+	xSemaphoreTake(s_latest_mutex, portMAX_DELAY);
+	if (s_has_latest_publication &&
+	    xTaskGetTickCount() - s_latest_tick > pdMS_TO_TICKS(HTTP_STREAM_STALE_MS)) {
+		last_sequence = s_latest_publication.sequence;
+	}
+	xSemaphoreGive(s_latest_mutex);
 
 	while (true) {
 		gnss_publication_t publication;
@@ -541,6 +560,8 @@ static const httpd_uri_t gnss_config_post_uri = {
  * See gnss_config_text.h and README "GNSS settings sync".
  */
 #define GNSS_SETTINGS_WAIT_MS 4500
+/* One NAV-SAT poll: the reply follows within one navigation epoch (100 ms at 10 Hz). */
+#define GNSS_SATS_WAIT_MS 1500
 
 static esp_err_t gnss_settings_send(httpd_req_t *req, const char *status_line,
 				    const gnss_settings_snapshot_t *snapshot)
@@ -590,6 +611,76 @@ static esp_err_t gnss_settings_get_handler(httpd_req_t *req)
 	free(snapshot);
 	return sent;
 }
+
+/*
+ * GET /gnss/sats: every satellite the module knows or tracks, from one UBX-NAV-SAT poll.
+ * GGA's satellite field stops at 12; "used" here is the real count. JSON:
+ *   {"itow_ms":..,"age_ms":..,"used":N,"tracked":N,"known":N,
+ *    "sats":[{"sys":"G","id":5,"cno":42,"elev":35,"azim":120,"q":7,"used":1},...]}
+ * sys: G GPS, S SBAS, E Galileo, C BeiDou, J QZSS, R GLONASS. tracked = cno > 0.
+ * 409 while the module sleeps or a configuration pass runs (a poll would wake or disturb it),
+ * 503 when the module does not answer.
+ */
+static esp_err_t gnss_sats_get_handler(httpd_req_t *req)
+{
+	static const char SYS[] = { 'G', 'S', 'E', 'C', '?', 'J', 'R' };
+	gnss_sats_t *sats = calloc(1, sizeof(*sats));
+	const size_t cap = 160 + GNSS_SATS_MAX * 72;
+	char *body = malloc(cap);
+	if (sats == NULL || body == NULL) {
+		free(sats);
+		free(body);
+		return httpd_resp_send_500(req);
+	}
+
+	const esp_err_t err = gnss_sats_read(sats, pdMS_TO_TICKS(GNSS_SATS_WAIT_MS));
+	esp_err_t sent;
+	if (err == ESP_ERR_INVALID_STATE) {
+		sent = gnss_config_send_error(req, "409 Conflict",
+					      "GNSS module asleep or being configured; retry\n");
+	} else if (err != ESP_OK) {
+		sent = gnss_config_send_error(req, "503 Service Unavailable",
+					      "no UBX-NAV-SAT reply from the GNSS module\n");
+	} else {
+		unsigned used = 0, tracked = 0;
+		for (uint8_t i = 0; i < sats->count; i++) {
+			used += sats->sat[i].used;
+			tracked += sats->sat[i].cno > 0;
+		}
+		size_t len = (size_t)snprintf(body, cap,
+			"{\"itow_ms\":%lu,\"age_ms\":%lu,\"used\":%u,\"tracked\":%u,\"known\":%u,\"sats\":[",
+			(unsigned long)sats->itow_ms, (unsigned long)sats->age_ms, used, tracked,
+			(unsigned)sats->count);
+		for (uint8_t i = 0; i < sats->count && len < cap; i++) {
+			const gnss_sat_t *s = &sats->sat[i];
+			len += (size_t)snprintf(body + len, cap - len,
+				"%s{\"sys\":\"%c\",\"id\":%u,\"cno\":%u,\"elev\":%d,\"azim\":%d,\"q\":%u,\"used\":%u}",
+				i ? "," : "", s->gnss_id < sizeof(SYS) ? SYS[s->gnss_id] : '?',
+				(unsigned)s->sv_id, (unsigned)s->cno, (int)s->elev, (int)s->azim,
+				(unsigned)s->quality, (unsigned)s->used);
+		}
+		if (len < cap) {
+			len += (size_t)snprintf(body + len, cap - len, "]}\n");
+		}
+		if (len >= cap) {
+			sent = httpd_resp_send_500(req);
+		} else {
+			httpd_resp_set_type(req, "application/json");
+			httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+			sent = httpd_resp_send(req, body, (ssize_t)len);
+		}
+	}
+	ESP_LOGD(TAG, "GET %s: %s", req->uri, esp_err_to_name(err));
+	free(sats);
+	free(body);
+	return sent;
+}
+
+static const httpd_uri_t gnss_sats_get_uri = {
+	.uri = "/gnss/sats",
+	.method = HTTP_GET,
+	.handler = gnss_sats_get_handler,
+};
 
 static esp_err_t gnss_settings_post_handler(httpd_req_t *req)
 {
@@ -812,6 +903,7 @@ static void http_stack_task(void *arg)
 		xSemaphoreTake(s_latest_mutex, portMAX_DELAY);
 		s_latest_publication = publication;
 		s_has_latest_publication = true;
+		s_latest_tick = xTaskGetTickCount();
 		xSemaphoreGive(s_latest_mutex);
 
 		for (size_t index = 0; index < CONFIG_STREAM_MAX_HTTP_CLIENTS; index++) {
@@ -849,12 +941,16 @@ esp_err_t http_stream_stack_init(void)
 	 */
 	config.lru_purge_enable = false;
 	/*
-	 * Fourteen handlers are registered below (/stream, /view, /write,
+	 * Fifteen handlers are registered below (/stream, /view, /write,
 	 * /gnss/loopback, /info, GET+POST /gnss/config, GET+POST /gnss/settings,
-	 * four OTA routes, /log). Sized with headroom so the next route does not
-	 * trip ESP_ERROR_CHECK at boot.
+	 * four OTA routes, /log, /blackbox), plus /power, /power/status and /gnss/sats. One spare: raise
+	 * this with the next route, or ESP_ERROR_CHECK trips at boot.
 	 */
-	config.max_uri_handlers = 16;
+#if CONFIG_POWER_TEST_HOOKS
+	config.max_uri_handlers = 20; /* plus POST /test (bench test builds only) */
+#else
+	config.max_uri_handlers = 19;
+#endif
 	config.max_open_sockets = CONFIG_STREAM_MAX_HTTP_CLIENTS + 4;
 
 	httpd_handle_t server = NULL;
@@ -870,9 +966,13 @@ esp_err_t http_stream_stack_init(void)
 	ESP_ERROR_CHECK(httpd_register_uri_handler(server, &gnss_config_post_uri));
 	ESP_ERROR_CHECK(httpd_register_uri_handler(server, &gnss_settings_get_uri));
 	ESP_ERROR_CHECK(httpd_register_uri_handler(server, &gnss_settings_post_uri));
+	ESP_ERROR_CHECK(httpd_register_uri_handler(server, &gnss_sats_get_uri));
 	ESP_ERROR_CHECK(httpd_register_err_handler(server, HTTPD_404_NOT_FOUND, http_not_found_handler));
 	ESP_ERROR_CHECK(ota_update_register_http_handlers(server));
 	ESP_ERROR_CHECK(log_stream_register_http_handlers(server));
+	ESP_ERROR_CHECK(blackbox_register_http_handlers(server));
+	ESP_ERROR_CHECK(power_save_register_http_handlers(server));
+	ESP_ERROR_CHECK(test_hooks_register_http_handlers(server));
 
 	return ESP_OK;
 }

@@ -5,3 +5,7 @@ CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
 # esp32_wifi network.
 CONFIG_STREAM_WIFI_SSID="esp32_wifi"
 CONFIG_STREAM_WIFI_PASSWORD="esp32stream"
+
+# Automatic motion-based power policy (only sleeps with MPU fusion).
+CONFIG_POWER_SAVE=y
+CONFIG_PM_ENABLE=y

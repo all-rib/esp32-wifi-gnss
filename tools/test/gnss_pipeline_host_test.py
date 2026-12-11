@@ -34,11 +34,12 @@ header=r'''
 #define portEXIT_CRITICAL(x) ((void)(x))
 typedef void *TimerHandle_t;
 typedef struct { uint16_t gga_len; uint8_t gga[128]; uint16_t rmc_len; uint8_t rmc[128]; int hdop_milli; uint32_t input_epoch; } gnss_candidate_t;
-typedef struct { bool in_sentence; uint16_t sentence_len; uint8_t sentence[128]; bool has_pending_gga; uint16_t pending_gga_len; uint8_t pending_gga[128]; int pending_gga_hdop_milli; bool pending_gga_has_fix; } nmea_parser_state_t;
+typedef struct { bool in_sentence; uint16_t sentence_len; uint8_t sentence[128]; bool has_pending_gga; uint16_t pending_gga_len; uint8_t pending_gga[128]; int pending_gga_hdop_milli; bool pending_gga_has_fix; bool pending_gga_dropped; bool has_pending_rmc; uint16_t pending_rmc_len; uint8_t pending_rmc[128]; } nmea_parser_state_t;
 static bool s_input_override_active;
 static uint32_t s_input_epoch=1, s_fix_total, s_fix_snapshot_index, s_fix_snapshots[11];
 static int s_fix_rate_lock, candidates;
-static void gnss_candidate_send(const gnss_candidate_t *c) { (void)c; candidates++; }
+static gnss_candidate_t last_candidate;
+static void gnss_candidate_send(const gnss_candidate_t *c) { last_candidate=*c; candidates++; }
 typedef int esp_err_t;
 typedef unsigned TickType_t;
 #define ESP_OK 0
@@ -52,7 +53,7 @@ typedef unsigned TickType_t;
 #define CONFIG_GNSS_M10_BEIDOU_DEFAULT 1
 typedef enum { GNSS_CFG_REQUEST_BOOT, GNSS_CFG_REQUEST_APPLY, GNSS_CFG_REQUEST_READ } gnss_cfg_request_type_t;
 typedef struct { gnss_cfg_request_type_t type; } gnss_cfg_request_t;
-static bool s_cfg_busy, s_cfg_link_ready=true, s_desired_saved;
+static bool s_cfg_busy, s_cfg_link_ready=true, s_desired_saved, s_power_asleep;
 static uint32_t s_desired[GNSS_M10_MAX_SETTINGS];
 static gnss_m10_report_t s_last_report;
 static uint32_t s_rate_hz=10;
@@ -67,7 +68,7 @@ static esp_err_t gnss_desired_store(const uint32_t *values, uint32_t filter_inde
 static volatile uint32_t s_filter_index = GNSS_FILTER_INDEX_DEFAULT;
 #define ESP_LOGI(...) ((void)0)
 '''
-names=['hex_digit_value','nmea_checksum_ok','nmea_get_field_range','nmea_parse_decimal_milli','nmea_parse_hdop_milli','nmea_field_starts_with','nmea_parser_complete_sentence','nmea_parser_feed','gnss_fix_hz_tenths','fix_rate_timer_callback','gnss_bds_index','gnss_desired_defaults','gnss_snapshot_fill','gnss_status_fill','gnss_config_status_get','gnss_cfg_claim','gnss_cfg_run','gnss_settings_apply','gnss_config_beidou_set']
+names=['hex_digit_value','nmea_checksum_ok','nmea_get_field_range','nmea_parse_decimal_milli','nmea_parse_hdop_milli','nmea_field_starts_with','nmea_same_time','nmea_pair_emit','nmea_parser_complete_sentence','nmea_parser_feed','gnss_fix_hz_tenths','fix_rate_timer_callback','gnss_bds_index','gnss_desired_defaults','gnss_snapshot_fill','gnss_status_fill','gnss_config_status_get','gnss_cfg_claim','gnss_cfg_run','gnss_settings_apply','gnss_config_beidou_set']
 tests=r'''
 static void feed(nmea_parser_state_t *p, const char *payload) {
     uint8_t checksum=0; char sentence[128];
@@ -109,6 +110,44 @@ int main(void) {
     assert(candidates==106 && s_fix_total==100);
     for (int sec=0; sec<10; sec++) fix_rate_timer_callback(NULL);
     assert(gnss_fix_hz_tenths()==0);
+    /* M10 order: RMC then GGA within each epoch. Every pair must hold ONE epoch (2026-12-09:
+     * pairing a GGA with the next RMC mixed epochs 0.1 s apart). */
+    {
+        nmea_parser_state_t m10={0};
+        const char *tod[]={"121438.00","121438.10","121438.20","121438.30"};
+        int before=candidates;
+        for (int i=0; i<4; i++) {
+            char payload[120];
+            snprintf(payload,sizeof(payload),"GNRMC,%s,A,2612.50697,S,05242.03513,W,0.022,,091226,,,A,V",tod[i]); feed(&m10,payload);
+            snprintf(payload,sizeof(payload),"GNGGA,%s,2612.50697,S,05242.03513,W,1,12,0.64,778.1,M,4.2,M,,",tod[i]); feed(&m10,payload);
+            assert(candidates==before+i+1);
+            assert(memcmp(last_candidate.gga+7,tod[i],9)==0 && memcmp(last_candidate.rmc+7,tod[i],9)==0);
+            assert(memcmp(last_candidate.gga+3,"GGA",3)==0 && memcmp(last_candidate.rmc+3,"RMC",3)==0);
+        }
+        /* An RMC whose GGA never comes is replaced by the next epoch's, never paired across. */
+        feed(&m10,"GNRMC,121438.40,A,2612.50697,S,05242.03513,W,0.022,,091226,,,A,V");
+        feed(&m10,"GNRMC,121438.50,A,2612.50697,S,05242.03513,W,0.022,,091226,,,A,V");
+        feed(&m10,"GNGGA,121438.50,2612.50697,S,05242.03513,W,1,12,0.64,778.1,M,4.2,M,,");
+        assert(candidates==before+5 && memcmp(last_candidate.rmc+7,"121438.50",9)==0);
+        /* A GGA with no RMC of its epoch is not paired with the next epoch's RMC either. */
+        feed(&m10,"GNGGA,121438.60,2612.50697,S,05242.03513,W,1,12,0.64,778.1,M,4.2,M,,");
+        feed(&m10,"GNRMC,121438.70,A,2612.50697,S,05242.03513,W,0.022,,091226,,,A,V");
+        assert(candidates==before+5);
+        feed(&m10,"GNGGA,121438.70,2612.50697,S,05242.03513,W,1,12,0.64,778.1,M,4.2,M,,");
+        assert(candidates==before+6 && memcmp(last_candidate.gga+7,"121438.70",9)==0);
+        /* A GGA over the HDOP limit takes its own RMC with it, in either order. */
+        int fixes=(int)s_fix_total;
+        feed(&m10,"GNRMC,121438.80,A,2612.50697,S,05242.03513,W,0.022,,091226,,,A,V");
+        feed(&m10,"GNGGA,121438.80,2612.50697,S,05242.03513,W,1,12,3.00,778.1,M,4.2,M,,");
+        feed(&m10,"GNGGA,121438.90,2612.50697,S,05242.03513,W,1,12,3.00,778.1,M,4.2,M,,");
+        feed(&m10,"GNRMC,121438.90,A,2612.50697,S,05242.03513,W,0.022,,091226,,,A,V");
+        feed(&m10,"GNGGA,121439.00,2612.50697,S,05242.03513,W,1,12,0.64,778.1,M,4.2,M,,");
+        assert(candidates==before+6 && (int)s_fix_total==fixes && !m10.has_pending_rmc);
+        /* No time yet (both fields empty): still a pair, so the antenna stays visible. */
+        feed(&m10,"GNRMC,,V,,,,,,,,,,N,V");
+        feed(&m10,"GNGGA,,,,,,0,00,99.99,,,,,,");
+        assert(candidates==before+7);
+    }
     size_t count; const gnss_m10_setting_t *settings = gnss_m10_settings(&count);
     int meas = gnss_m10_find("CFG-RATE-MEAS", 13), bds = gnss_bds_index();
     gnss_desired_defaults(s_desired);

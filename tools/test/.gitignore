@@ -1,2 +1,6 @@
 gnss_m10_host_test
 stream_pacing_host_test
+nmea_fused_host_test
+reset_policy_host_test
+blackbox_host_test
+mpu_variant_host_test

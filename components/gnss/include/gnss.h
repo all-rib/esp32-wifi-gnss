@@ -29,7 +29,14 @@ typedef struct {
 } gnss_loopback_result_t;
 
 esp_err_t gnss_stack_init(void);
+/* Starts the GNSS tasks and the fusion (when its part is on, see reset_ctl). Runs once; a second
+ * call (the safe-mode retry) does nothing. */
 esp_err_t gnss_stack_start_tasks(void);
+/* Starts the fusion alone, for its safe-mode retry while the GNSS tasks run (no-op without
+ * CONFIG_GNSS_FUSION). */
+esp_err_t gnss_start_fusion(void);
+/* Checksum-valid NMEA sentences received from the module since boot (wraps). Any task. */
+uint32_t gnss_link_sentences(void);
 bool gnss_publication_receive(gnss_publication_t *publication, TickType_t ticks_to_wait);
 
 /*
@@ -91,3 +98,40 @@ esp_err_t gnss_settings_read(gnss_settings_snapshot_t *snapshot, TickType_t time
 esp_err_t gnss_settings_apply(const uint32_t *values, const bool *present, bool reset,
 			      uint32_t filter_index, bool filter_present,
 			      TickType_t timeout, gnss_settings_snapshot_t *snapshot);
+
+/* Asynchronous power requests, executed by the GNSS configuration task. */
+typedef struct {
+    bool busy, asleep, ready;
+    esp_err_t result;
+    uint32_t sentences;
+} gnss_power_status_t;
+esp_err_t gnss_power_request(bool asleep);
+void gnss_power_status(gnss_power_status_t *status);
+
+/*
+ * Every satellite the M10 knows or tracks (UBX-NAV-SAT, polled on request). GGA's satellite
+ * field stops at 12; this is the full list, with the ones used in the fix flagged.
+ */
+#define GNSS_SATS_MAX 42 /* NAV-SAT payload 8 + 12 per satellite must fit UBX_RX_MAX_PAYLOAD (512) */
+typedef struct {
+    uint8_t gnss_id; /* 0 GPS, 1 SBAS, 2 Galileo, 3 BeiDou, 5 QZSS, 6 GLONASS */
+    uint8_t sv_id;
+    uint8_t cno;     /* dBHz, 0 = no signal */
+    int8_t elev;     /* degrees, outside -90..90 = unknown */
+    int16_t azim;    /* degrees */
+    uint8_t quality; /* NAV-SAT qualityInd 0..7 */
+    bool used;       /* used in the navigation solution */
+} gnss_sat_t;
+typedef struct {
+    uint32_t itow_ms;
+    uint32_t age_ms;  /* since the reply arrived */
+    uint8_t count;
+    gnss_sat_t sat[GNSS_SATS_MAX];
+} gnss_sats_t;
+/*
+ * Polls UBX-NAV-SAT and waits for the reply. Never wakes a sleeping module.
+ *   ESP_OK                 *sats filled
+ *   ESP_ERR_INVALID_STATE  module asleep, configuring or not linked yet (HTTP 409)
+ *   ESP_ERR_TIMEOUT        no reply in time (more than GNSS_SATS_MAX satellites is dropped too)
+ */
+esp_err_t gnss_sats_read(gnss_sats_t *sats, TickType_t timeout);

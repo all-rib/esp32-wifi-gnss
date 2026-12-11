@@ -1,0 +1,39 @@
+menu "Supervisor and bench tests"
+
+    config POWER_SAVE
+        bool "Automatic motion-based rest and deep sleep"
+        default y
+        select PM_ENABLE
+        help
+            With MPU-6050 fusion: rest after 5 minutes without motion, deep sleep
+            after 20 minutes, motion wake on GPIO32. No motion source stays awake.
+            Wi-Fi remains available in REST; deep sleep disconnects all clients.
+
+    config POWER_MOTION_RMS_MG
+        int "Motion high-pass RMS threshold (mg), provisional until engine calibration"
+        range 10 1000
+        default 48
+        help
+            The probe's raw MOT_THR=4 corresponds to roughly 24-48 mg on this board.
+            Use 48 mg and sustained windows to reject short stationary bench transients.
+            This is independent of navigation standstill; validate on the tractor.
+
+    config SUPERVISOR_STABLE_S
+        int "Seconds of uptime that make a boot stable"
+        range 60 3600
+        default 600
+        help
+            A boot this old is stable: an earlier crash no longer counts towards a crash loop. It is
+            also the safe-mode retry period and the wait before an ESP restart for a silent part.
+            600 s in every product build: at least 10 min for an OTA. Lower only in bench test
+            builds, so the unattended routine (plans/power-saving/BENCH-RIG.md) runs faster.
+
+    config POWER_TEST_HOOKS
+        bool "Bench test hooks: POST /test (never in a product build)"
+        default n
+        help
+            Faults on demand for the bench routine: panic, a task that stops feeding the task
+            watchdog, a part that crashes N times T s after it starts. One more HTTP route.
+            Product configs must leave this off.
+
+endmenu

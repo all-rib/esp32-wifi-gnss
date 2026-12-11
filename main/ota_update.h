@@ -1,4 +1,5 @@
 #pragma once
+#include <stdbool.h>
 
 #include "esp_err.h"
 #include "esp_http_server.h"
@@ -15,3 +16,6 @@
 esp_err_t ota_update_stack_init(void);
 esp_err_t ota_update_register_http_handlers(httpd_handle_t server);
 esp_err_t ota_update_start_task(void);
+
+/* Read-only power inhibitor while the new image awaits confirmation. */
+bool ota_update_confirmation_pending(void);
