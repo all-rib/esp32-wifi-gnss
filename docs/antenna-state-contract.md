@@ -135,6 +135,9 @@ done=restore
 - After a power-on, `imu.mount` starts wanted. The filter runs on GNSS (and learns a mount again)
   until a `put` arrives; a learned mount that converges before the restore wins and is offered as
   an item once the `want` is closed.
+- A mount re-learn asked while `imu.mount` is wanted closes the `want`: a `put` for it is ignored,
+  so the old mount does not come back, and `-` is offered at once so the tablet forgets it too
+  (added 2026-12-15; the tablet side is unchanged).
 
 ## `/fusion/settings`: tablet-owned filter and IMU settings
 
