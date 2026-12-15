@@ -237,6 +237,16 @@ size_t gnss_settings_format(char *out, size_t cap, const gnss_settings_snapshot_
 	}
 	used = (size_t)written;
 
+	if (snapshot->keep_lines) {
+		written = snprintf(out + used, cap - used, "keep_pending=%lu\nkeep_want=%d\n",
+				   (unsigned long)snapshot->keep_pending, snapshot->keep_want ? 1 : 0);
+		if (written < 0 || (size_t)written >= cap - used) {
+			out[0] = '\0';
+			return 0;
+		}
+		used += (size_t)written;
+	}
+
 	for (size_t i = 0; i < count; i++) {
 		if (snapshot->state[i] == GNSS_M10_KEY_VALUE) {
 			written = snprintf(out + used, cap - used, "%s=%ld\n", settings[i].name,

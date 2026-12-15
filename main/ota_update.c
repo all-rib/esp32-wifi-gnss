@@ -36,6 +36,7 @@
 #include "psa/crypto.h"
 
 #include "app_version.h"
+#include "bb_events.h"
 #include "ota_update.h"
 #include "power_save.h"
 
@@ -183,6 +184,7 @@ static void ota_confirmation_timeout_callback(TimerHandle_t timer)
 	 */
 	if (ota_confirmation_pending_get()) {
 		ESP_LOGE(TAG, "firmware confirmation timed out; rebooting to trigger rollback");
+		bb_event(BB_EV_OTA_ROLLED_BACK); /* kept if the older image has the same event log layout */
 		esp_restart();
 	}
 }
@@ -350,6 +352,7 @@ static esp_err_t ota_confirm_post_handler(httpd_req_t *req)
 	xTimerStop(s_confirmation_timer, 0);
 	/* The task watchdog stays in panic mode: the reset controller (supervisor_start) wants it so. */
 	ESP_LOGI(TAG, "running firmware confirmed");
+	bb_event(BB_EV_OTA_CONFIRMED);
 	return ota_send_text(req, NULL, "running firmware confirmed\n");
 }
 
@@ -380,6 +383,7 @@ static esp_err_t ota_rollback_post_handler(httpd_req_t *req)
 	}
 
 	ESP_LOGW(TAG, "manual rollback selected");
+	bb_event(BB_EV_OTA_ROLLED_BACK);
 	const esp_err_t response_err = ota_send_text(req, NULL, "rollback selected; rebooting\n");
 	ota_restart_schedule();
 	return response_err;

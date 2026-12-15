@@ -13,6 +13,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "app_version.h"
+#include "bb_events.h"
 #include "generic_task.h"
 #include "gnss.h"
 #include "gnss_fusion.h"
@@ -195,6 +196,7 @@ void power_save_tick(uint32_t now)
             if (err == ESP_OK && !rtc_gpio_get_level(MOTION_PIN)) {
                 ESP_LOGI(TAG, "deep sleep: idle %lu s; motion wakes GPIO32; Wi-Fi/HTTP offline",
                          (unsigned long)idle);
+                bb_event(BB_EV_DEEP_SLEEP);
                 esp_deep_sleep_start();
             }
             taskENTER_CRITICAL(&s_lock);

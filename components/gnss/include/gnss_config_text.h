@@ -67,7 +67,8 @@ size_t gnss_config_status_format(char *out, size_t cap, const gnss_config_status
 /*
  * --- /gnss/settings (contract v2): every catalog key, tablet-driven --------
  *
- * GET body: status lines (module, rate_hz, fix_hz) then one NAME=value line
+ * GET body: status lines (module, rate_hz, fix_hz, and keep_pending, keep_want
+ * when the caller fills them) then one NAME=value line
  * per catalog key that was read; NAME=unsupported for keys the module does
  * not know. POST body: NAME=value lines (any subset), or the single line
  * "reset". See README "GNSS settings sync".
@@ -92,6 +93,9 @@ typedef struct {
 	uint8_t state[GNSS_M10_MAX_SETTINGS]; /* gnss_m10_key_state_t per catalog index */
 	uint32_t value[GNSS_M10_MAX_SETTINGS];
 	uint32_t filter_index; /* ESP-FILTERING_INDEX; 0 = not reported */
+	bool keep_lines;       /* add keep_pending= and keep_want= after the status lines (/keep) */
+	uint32_t keep_pending;
+	bool keep_want;
 } gnss_settings_snapshot_t;
 
 /*

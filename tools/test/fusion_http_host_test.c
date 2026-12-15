@@ -38,6 +38,7 @@ esp_err_t esp_read_mac(uint8_t *m, int type)
 { (void)type; const uint8_t mac[] = {0x94,0x51,0xdc,0x2d,0x17,0xb4}; memcpy(m, mac, 6); return mac_failed ? ESP_FAIL : ESP_OK; }
 int64_t esp_timer_get_time(void) { return 2000000; }
 void flash_count_get(flash_count_t *out) { *out = (flash_count_t){.writes=0, .writes_ota=17}; }
+void keep_counts(unsigned *pending, bool *want, uint32_t *dropped) { *pending = 2; *want = true; *dropped = 70000; }
 void gnss_fusion_settings_get(fusion_params_t *out, bool *a, bool *r)
 { *out = params; *a = active; *r = raw; }
 void gnss_fusion_status_get(gnss_fusion_status_t *out) { *out = snapshot; }
@@ -80,12 +81,14 @@ int main(void)
     control_result = ESP_OK;
     active = false; r = request(0, NULL); assert(strstr(r.response, "fusion=no_imu\n"));
     snapshot = (gnss_fusion_status_t){.available=true, .imu="mpu6500", .mode="raw", .mount="learning",
-        .at_us=1800000, .sample_us=1990000, .addr=0x68, .who_am_i=0x70, .samples=1234,
+        .at_us=1800000, .sample_us=1990000, .addr=0x68, .who_am_i=0x70, .samples=1234567,
         .temp_c10=314, .rate_hz=200, .metrics_valid=false};
     r = request(2, NULL);
     assert(!strcmp(r.status, "200 OK") && strstr(r.response, "imu=mpu6500\n"));
     assert(strstr(r.response, "age_ms=200\n") && strstr(r.response, "imu_sample_age_ms=10\n"));
     assert(strstr(r.response, "imu_temp_c=31.4\n") && strstr(r.response, "sigma_pos_m=-\n"));
+    assert(strstr(r.response, "imu_samples=1234567\n")); /* every digit, not 1.23457e+06 */
+    assert(strstr(r.response, "mount=learning\n") && strstr(r.response, "mount_ypr_deg=-\n"));
     snapshot.metrics_valid=true; snapshot.sigma_pos=0.4f; snapshot.mount="restored";
     r = request(2, NULL); assert(strstr(r.response, "sigma_pos_m=0.4\n"));
     assert(strstr(r.response, "mount_ypr_deg=0 0 0\n"));
@@ -96,7 +99,7 @@ int main(void)
     r = request(2, NULL); assert(strstr(r.response, "filter_running=0\n") && strstr(r.response, "imu=none\n"));
 #endif
     assert(strstr(r.response, "flash_writes=0\nflash_writes_ota=17\n"));
-    assert(strstr(r.response, "keep_pending=-\n"));
+    assert(strstr(r.response, "keep_pending=2\nkeep_want=1\nkeep_dropped=70000\n"));
     const int before = calls;
     r = request(1, "still_acc=0.2\nunknown=1\n"); assert(!strncmp(r.status, "400", 3) && calls == before);
     httpd_req_t big = {.content_len=FUSION_SETTINGS_BODY_MAX+1};

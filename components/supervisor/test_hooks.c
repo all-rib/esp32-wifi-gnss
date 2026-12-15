@@ -37,6 +37,12 @@ static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
 static volatile int s_hang = -1; /* th_task_t to hang, this boot only */
 static volatile bool s_armed_here; /* a crash hook armed in this boot fires from the next one */
 static esp_timer_handle_t s_panic_timer;
+static esp_err_t (*s_mount)(void);
+
+void test_hooks_set_mount(esp_err_t (*inject)(void))
+{
+	s_mount = inject;
+}
 
 static void rtc_valid(void)
 {
@@ -155,7 +161,16 @@ static esp_err_t test_handler(httpd_req_t *req)
 		ESP_LOGE(TAG, "test crash armed: %s, the next %d boots, %d s after it starts", arg, n, s);
 		return send(req, "200 OK", "crash armed\n");
 	}
-	return send(req, "400 Bad Request", "action: state, clear, panic, hang, crash\n");
+	if (!strcmp(action, "mount")) {
+		const esp_err_t err = s_mount ? s_mount() : ESP_ERR_NOT_SUPPORTED;
+		if (err != ESP_OK) {
+			snprintf(out, sizeof out, "mount not injected: %s\n", esp_err_to_name(err));
+			return send(req, "409 Conflict", out);
+		}
+		ESP_LOGW(TAG, "test mount injected");
+		return send(req, "200 OK", "mount injected; offered as imu.mount after 120 s in use\n");
+	}
+	return send(req, "400 Bad Request", "action: state, clear, panic, hang, crash, mount\n");
 }
 
 static const httpd_uri_t s_uri = {

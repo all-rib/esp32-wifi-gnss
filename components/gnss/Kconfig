@@ -127,7 +127,8 @@ menu "GNSS library"
         help
             For proving the black box on the bench (components/supervisor/blackbox.c):
             the gnss_uart task stops feeding the task watchdog, which then resets
-            the ESP (panic). The next boot's black-box record must name gnss_uart.
+            the ESP (panic). The next boot's event log must show "boot after task
+            watchdog" (code 4).
             Never set it in an image that leaves the bench.
 
 endmenu

@@ -15,6 +15,9 @@
  *                                      of the next N boots that run it, from the next boot on (not
  *                                      the one that armed it). The count is kept in RTC memory,
  *                                      which survives a panic; an EN reset or a power cut clears it
+ *   mount                              the fusion takes a fixed mount as if it had just converged
+ *                                      (the bench cannot drive): learned now, offered to the tablet
+ *                                      on /keep as imu.mount after it stayed in use 120 s
  */
 #include <stdint.h>
 
@@ -37,6 +40,9 @@ typedef enum {
 void test_hooks_point(th_task_t task, uint8_t part, uint32_t part_up_s);
 
 esp_err_t test_hooks_register_http_handlers(httpd_handle_t server);
+
+/* What `action=mount` calls (gnss_fusion_test_mount in fusion builds). Set once at boot. */
+void test_hooks_set_mount(esp_err_t (*inject)(void));
 #else
 static inline void test_hooks_point(th_task_t task, uint8_t part, uint32_t part_up_s)
 {

@@ -11,6 +11,7 @@
 #include <stdint.h>
 
 #include "esp_err.h"
+#include "sdkconfig.h"
 #include "fusion_settings.h"
 
 /*
@@ -29,8 +30,17 @@ uint32_t gnss_fusion_imu_samples(void);
 /* The IMU's temperature, read once a second, in 0.1 °C; INT16_MIN until a reading. Any task. */
 int16_t gnss_fusion_temp_c10(void);
 
-/* UTC now from the last NAV-PVT with a valid date and time, Unix seconds; 0 if none yet. Any task. */
-uint32_t gnss_fusion_utc(void);
+/*
+ * /keep restore of kind imu.mount (keep_register): the tablet gives back the mount after a
+ * power-on. Validates the payload (mount_payload.h); a mount learned here first wins. True when
+ * taken: the fusion task restarts the filter with it. Any task.
+ */
+bool gnss_fusion_mount_restore(const uint8_t *data, size_t len);
+
+#if CONFIG_POWER_TEST_HOOKS
+/* Bench test hook (POST /test?action=mount): a fixed mount, as if it had just converged. */
+esp_err_t gnss_fusion_test_mount(void);
+#endif
 
 /* One UBX-NAV-PVT payload as it arrived (any context; copies and queues it). */
 void gnss_fusion_nav_pvt(const uint8_t *payload, size_t len);

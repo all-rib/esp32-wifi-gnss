@@ -1,8 +1,10 @@
-/* Host test for components/supervisor/bb_core.c: events, text and JSON of the black box. */
+/* Host test for components/supervisor/bb_core.c: the event log, its clock and boot token, detection. */
 #include <stdio.h>
 #include <string.h>
 
 #include "bb_core.h"
+#include "bb_events.h"
+#include "rtc_seal.h"
 
 static int s_fail;
 #define CHECK(c)                                                                  \
@@ -13,349 +15,275 @@ static int s_fail;
 		}                                                                 \
 	} while (0)
 
-static bb_snap_t snap(uint32_t t)
+/* esp_reset_reason_t */
+enum { R_UNKNOWN, R_POWERON, R_EXT, R_SW, R_PANIC, R_INT_WDT, R_TASK_WDT, R_WDT, R_DEEPSLEEP, R_BROWNOUT,
+       R_SDIO, R_USB, R_JTAG, R_EFUSE, R_PWR_GLITCH, R_CPU_LOCKUP };
+
+#define S 1000000ull /* µs */
+
+static uint32_t s_next_token = 0x5f3a9c21;
+static int s_token_calls;
+static uint32_t token(void)
 {
-	bb_snap_t s;
-	memset(&s, 0, sizeof s);
-	s.uptime_s = t;
-	s.temp_c10 = BB_TEMP_NONE;
-	s.gnss_age_s = BB_AGE_NONE;
-	s.imu_age_s = BB_AGE_NONE;
-	s.heap_kb = 100;
-	s.heap_min_kb = 90;
-	s.cpu_mhz = 160;
-	return s;
+	s_token_calls++;
+	return s_next_token++;
 }
 
-static void test_sizes(void)
+static void fresh(bb_log_t *g, uint64_t rtc_us)
 {
-	CHECK(sizeof(bb_snap_t) == 24);
-	CHECK(sizeof(bb_event_t) == 8);
-	CHECK(sizeof(bb_record_t) == 368); /* the bb.record payload of the contract */
-	CHECK(sizeof(bb_slot_t) == 384);
-	CHECK(sizeof(bb_ring_t) == 28 + BB_RING * 384);
+	uint64_t now;
+	memset(g, 0xA5, sizeof *g); /* power-on garbage */
+	CHECK(!bb_log_open(g, R_POWERON, rtc_us, token, &now));
+	CHECK(now == rtc_us);
 }
 
-static void test_gnss_silent_and_back(void)
+static void test_layout_and_names(void)
 {
-	bb_detect_t d = { 0 };
-	bb_event_t ev[8];
-	bb_snap_t s = snap(10);
-	CHECK(bb_detect(&d, &s, ev, 8) == 0); /* never seen: not silent */
-	s.gnss_age_s = 4;
-	CHECK(bb_detect(&d, &s, ev, 8) == 0);
-	s.gnss_age_s = 5;
-	CHECK(bb_detect(&d, &s, ev, 8) == 1 && ev[0].code == BB_EV_GNSS_SILENT && ev[0].b == 5);
-	s.gnss_age_s = 9;
-	CHECK(bb_detect(&d, &s, ev, 8) == 0); /* once */
-	s.gnss_age_s = 2;
-	CHECK(bb_detect(&d, &s, ev, 8) == 0); /* hysteresis */
-	s.gnss_age_s = 0;
-	CHECK(bb_detect(&d, &s, ev, 8) == 1 && ev[0].code == BB_EV_GNSS_BACK);
-	/* off on purpose (safe mode): no verdict */
-	s.flags = BB_F_GNSS_OFF;
-	s.gnss_age_s = 60;
-	CHECK(bb_detect(&d, &s, ev, 8) == 0);
-}
-
-static void test_imu_silent_and_back(void)
-{
-	bb_detect_t d = { 0 };
-	bb_event_t ev[8];
-	bb_snap_t s = snap(3);
-	s.imu_age_s = 1;
-	CHECK(bb_detect(&d, &s, ev, 8) == 0);
-	s.imu_age_s = 2;
-	CHECK(bb_detect(&d, &s, ev, 8) == 1 && ev[0].code == BB_EV_IMU_SILENT);
-	s.imu_age_s = 0;
-	CHECK(bb_detect(&d, &s, ev, 8) == 1 && ev[0].code == BB_EV_IMU_BACK);
-}
-
-static void test_temperature_levels(void)
-{
-	bb_detect_t d = { 0 };
-	bb_event_t ev[8];
-	bb_snap_t s = snap(100);
-	s.temp_c10 = 495;
-	CHECK(bb_detect(&d, &s, ev, 8) == 0);
-	s.temp_c10 = 712; /* straight past 50, 60 and 70 */
-	int n = bb_detect(&d, &s, ev, 8);
-	CHECK(n == 3);
-	CHECK(ev[0].code == BB_EV_TEMP_UP && ev[0].a == 50 && ev[0].b == 712);
-	CHECK(ev[2].code == BB_EV_TEMP_UP && ev[2].a == 70);
-	CHECK(d.temp_level == 3);
-	s.temp_c10 = 675; /* below 70 but within 3 °C */
-	CHECK(bb_detect(&d, &s, ev, 8) == 0);
-	s.temp_c10 = 669;
-	n = bb_detect(&d, &s, ev, 8);
-	CHECK(n == 1 && ev[0].code == BB_EV_TEMP_DOWN && ev[0].a == 70);
-	s.temp_c10 = 900; /* 70 again, then 80; no level above 80 */
-	n = bb_detect(&d, &s, ev, 8);
-	CHECK(n == 2 && ev[1].a == 80 && d.temp_level == BB_TEMP_LEVELS);
-	s.temp_c10 = BB_TEMP_NONE; /* a missing reading changes nothing */
-	CHECK(bb_detect(&d, &s, ev, 8) == 0 && d.temp_level == BB_TEMP_LEVELS);
-	/* max limits the output, the state still moves */
-	bb_detect_t d2 = { 0 };
-	s.temp_c10 = 850;
-	CHECK(bb_detect(&d2, &s, ev, 1) == 1 && d2.temp_level == 4);
-}
-
-static void test_heap(void)
-{
-	bb_detect_t d = { 0 };
-	bb_event_t ev[8];
-	bb_snap_t s = snap(1);
-	s.heap_kb = 15;
-	CHECK(bb_detect(&d, &s, ev, 8) == 1 && ev[0].code == BB_EV_HEAP_LOW && ev[0].b == 15);
-	s.heap_kb = 20;
-	CHECK(bb_detect(&d, &s, ev, 8) == 0);
-	s.heap_kb = 24;
-	CHECK(bb_detect(&d, &s, ev, 8) == 1 && ev[0].code == BB_EV_HEAP_OK);
-}
-
-static void test_names(void)
-{
-	CHECK(!strcmp(bb_reason_name(9), "BROWNOUT"));
-	CHECK(!strcmp(bb_reason_name(6), "TASK_WDT"));
-	CHECK(!strcmp(bb_reason_name(15), "CPU_LOCKUP"));
-	CHECK(!strcmp(bb_reason_name(200), "?"));
-	CHECK(!strcmp(bb_exception_name(3), "ABORT"));
-	CHECK(!strcmp(bb_event_name(BB_EV_STA_LEAVE), "STA_LEAVE"));
-	CHECK(!strcmp(bb_event_name(BB_EV_COUNT), "?"));
-}
-
-static bb_record_t crash_record(void)
-{
-	bb_record_t r;
-	memset(&r, 0, sizeof r);
-	r.seq = 7;
-	r.boot = 41;
-	r.reason = 6; /* TASK_WDT */
-	r.source = BB_SRC_RTC;
-	strcpy(r.elf, "0123456789abcdef");
-	r.last = snap(11523);
-	r.last.utc = 1796400131; /* 2026-12-04 16:02:11 UTC */
-	r.last.temp_c10 = 785;
-	r.last.gnss_age_s = 0;
-	r.last.imu_age_s = 0;
-	r.last.stations = 1;
-	r.last.rssi = -61;
-	r.last.clients = 1;
-	r.temp_max_c10 = 790;
-	r.crash.valid = 1;
-	r.crash.exception = BB_EXC_ABORT;
-	r.crash.pc = 0x400d1234;
-	r.crash.bt[0] = 0x400d1234;
-	r.crash.bt[1] = 0x400d5678;
-	strcpy(r.crash.detail, "say \"hi\"\n\\");
-	strcpy(r.crash.task, "gnss_uart");
-	r.crash.wdt_uptime_s = 11522;
-	strcpy(r.crash.wdt, "gnss_uart (CPU 0)");
-	r.n_events = 2;
-	r.ev[0] = (bb_event_t){ 11000, BB_EV_TEMP_UP, 70, 701 };
-	r.ev[1] = (bb_event_t){ 11500, BB_EV_STA_LEAVE, 1, 200 };
-	return r;
-}
-
-static void test_summary(void)
-{
-	bb_record_t r = crash_record();
-	char buf[1024];
-	const size_t n = bb_summary(buf, sizeof buf, &r);
-	CHECK(n == strlen(buf));
-	CHECK(strstr(buf, "boot 41 ended: TASK_WDT"));
-	CHECK(strstr(buf, "after 3h12m03s"));
-	CHECK(strstr(buf, "2026-12-04 16:02:11 UTC"));
-	CHECK(strstr(buf, "IMU 78.5 C (max 79.0)"));
-	CHECK(strstr(buf, "1 station -61 dBm"));
-	CHECK(strstr(buf, "crash: ABORT"));
-	CHECK(strstr(buf, "at 0x400d1234 in task gnss_uart"));
-	CHECK(strstr(buf, "backtrace 0x400d1234 0x400d5678;"));
-	CHECK(strstr(buf, "task watchdog at 11522 s: gnss_uart (CPU 0)"));
-	CHECK(strstr(buf, "11000 s TEMP_UP 70 C (70.1)"));
-	CHECK(strstr(buf, "11500 s STA_LEAVE aid 1 reason 200"));
-
-	/* cut short, still terminated */
-	char small[40];
-	const size_t k = bb_summary(small, sizeof small, &r);
-	CHECK(k == sizeof small - 1 && small[k] == '\0');
-	CHECK(bb_summary(small, 1, &r) == 0 && small[0] == '\0');
-	CHECK(bb_summary(small, 0, &r) == 0);
-
-	/* power cut with no checkpoint */
-	bb_record_t none;
-	memset(&none, 0, sizeof none);
-	none.boot = 3;
-	none.reason = 1;
-	bb_summary(buf, sizeof buf, &none);
-	CHECK(!strcmp(buf, "boot 3 ended: POWERON (power was cut (or first power-on)); nothing recorded about it"));
-
-	/* negative temperature */
-	r.last.temp_c10 = -5;
-	r.temp_max_c10 = BB_TEMP_NONE;
-	bb_summary(buf, sizeof buf, &r);
-	CHECK(strstr(buf, "IMU -0.5 C,"));
-}
-
-/* Enough of a JSON check for this output: quotes balance outside strings, brackets nest. */
-static int json_ok(const char *s)
-{
-	int depth = 0;
-	bool in_str = false;
-	for (; *s; s++) {
-		if (in_str) {
-			if (*s == '\\') {
-				if (!s[1]) {
-					return 0;
-				}
-				s++;
-			} else if (*s == '"') {
-				in_str = false;
-			} else if ((unsigned char)*s < 0x20) {
-				return 0;
-			}
-		} else if (*s == '"') {
-			in_str = true;
-		} else if (*s == '{' || *s == '[') {
-			depth++;
-		} else if (*s == '}' || *s == ']') {
-			if (--depth < 0) {
-				return 0;
-			}
-		}
+	CHECK(sizeof(bb_log_t) == 232);
+	CHECK(BB_PAYLOAD_MAX == 197);
+	/* the contract's table, code by code */
+	static const char *const T[] = {
+		NULL,
+		"boot after power-on", "boot after panic", "boot after interrupt watchdog", "boot after task watchdog",
+		"boot after brownout", "boot after software restart", "wake from deep sleep", "safe mode entered",
+		"GNSS silent", "GNSS back", "IMU silent", "IMU back", "temperature high",
+		"temperature back to normal", "free heap low", "free heap back", "tablet joined the Wi-Fi",
+		"tablet left the Wi-Fi", "firmware update received, waiting for confirmation",
+		"firmware update confirmed", "firmware update rolled back", "deep sleep entered", "mount learned",
+		"mount dropped", "boot after abort", "boot after other reset",
+	};
+	CHECK(BB_EV_END == 27);
+	for (int c = 1; c < BB_EV_END; c++) {
+		CHECK(!strcmp(bb_event_name((uint8_t)c), T[c]));
 	}
-	return depth == 0 && !in_str;
+	CHECK(!strcmp(bb_event_name(0), "?") && !strcmp(bb_event_name(27), "?") && !strcmp(bb_event_name(255), "?"));
+	CHECK(!strcmp(bb_reason_name(R_PANIC), "PANIC") && !strcmp(bb_reason_name(99), "?"));
 }
 
-static void test_json(void)
+static void test_boot_events(void)
 {
-	bb_record_t r = crash_record();
-	char buf[2048];
-	bb_json_record(buf, sizeof buf, &r);
-	CHECK(json_ok(buf));
-	CHECK(strstr(buf, "\"ended_by\":\"TASK_WDT\""));
-	CHECK(strstr(buf, "\"utc\":\"2026-12-04T16:02:11Z\""));
-	CHECK(strstr(buf, "\"temp_c\":78.5"));
-	CHECK(strstr(buf, "\"detail\":\"say \\\"hi\\\"\\u000a\\\\\""));
-	CHECK(strstr(buf, "\"backtrace\":[\"0x400d1234\",\"0x400d5678\"],\"wdt_uptime_s\":11522"));
-	CHECK(strstr(buf, "{\"uptime_s\":11500,\"event\":\"STA_LEAVE\",\"a\":1,\"b\":200}"));
-
-	/* no crash, no events, unknown values */
-	bb_record_t q;
-	memset(&q, 0, sizeof q);
-	q.reason = 9;
-	q.source = BB_SRC_CHECKPOINT;
-	q.last = snap(70);
-	q.last.flags = BB_F_GNSS_OFF | BB_F_IMU_OFF | BB_F_NO_WIFI;
-	q.temp_max_c10 = BB_TEMP_NONE;
-	bb_json_record(buf, sizeof buf, &q);
-	CHECK(json_ok(buf));
-	CHECK(strstr(buf, "\"utc\":null,\"temp_c\":null"));
-	CHECK(strstr(buf, "\"gnss_age_s\":null,\"imu_age_s\":null,\"stations\":null"));
-	CHECK(strstr(buf, "\"safe_mode\":\"gnss+imu\""));
-	CHECK(!strstr(buf, "crash"));
-	CHECK(strstr(buf, "\"events\":[]}"));
-
-	/* a field with no NUL stops at its size */
-	memset(r.crash.task, 'x', sizeof r.crash.task);
-	bb_json_record(buf, sizeof buf, &r);
-	CHECK(json_ok(buf));
-	CHECK(strstr(buf, "\"task\":\"xxxxxxxxxxxxxxxx\""));
-
-	/* cut short: terminated, never past the buffer */
-	char small[64];
-	memset(small, 'Z', sizeof small);
-	const size_t k = bb_json_record(small, 50, &r);
-	CHECK(k == 49 && small[49] == '\0' && small[50] == 'Z');
-}
-
-/* The RTC ring: power-on garbage, newest first, revisions, kept flags, drops, damage. */
-static void test_ring(void)
-{
-	static bb_ring_t g;
-	memset(&g, 0x5a, sizeof g); /* what a power-on leaves */
-	CHECK(!bb_ring_open(&g));
-	CHECK(g.hdr.count == 0 && g.hdr.boot == 0 && bb_ring_get(&g, 0) == NULL && bb_ring_pending(&g) == 0);
-	CHECK(bb_ring_new_boot(&g) == 1);
-	CHECK(bb_ring_open(&g)); /* a reset that keeps RTC memory: same ring */
-	CHECK(g.hdr.boot == 1);
-
-	/* six boots end: the ring keeps the last four, newest first */
-	for (uint32_t b = 1; b <= 6; b++) {
-		bb_record_t r;
-		memset(&r, 0, sizeof r);
-		r.boot = b;
-		r.reason = 3;
-		const bb_slot_t *s = bb_ring_push(&g, &r);
-		CHECK(s->rev == b && s->rec.seq == b && !s->kept && r.seq == b);
-		if (b == 2) {
-			CHECK(bb_ring_ack(&g, 2)); /* the tablet kept boot 2 before it was pushed out */
-		}
-		CHECK(bb_ring_new_boot(&g) == b + 1);
+	CHECK(bb_boot_event(R_POWERON, false) == BB_EV_BOOT_POWER_ON);
+	CHECK(bb_boot_event(R_PANIC, false) == BB_EV_BOOT_PANIC);
+	CHECK(bb_boot_event(R_PANIC, true) == BB_EV_BOOT_ABORT);
+	CHECK(bb_boot_event(R_INT_WDT, false) == BB_EV_BOOT_INT_WDT);
+	CHECK(bb_boot_event(R_TASK_WDT, false) == BB_EV_BOOT_TASK_WDT);
+	CHECK(bb_boot_event(R_BROWNOUT, false) == BB_EV_BOOT_BROWNOUT);
+	CHECK(bb_boot_event(R_PWR_GLITCH, false) == BB_EV_BOOT_BROWNOUT);
+	CHECK(bb_boot_event(R_SW, false) == BB_EV_BOOT_SW);
+	CHECK(bb_boot_event(R_DEEPSLEEP, false) == BB_EV_WAKE);
+	const uint8_t other[] = { R_UNKNOWN, R_EXT, R_WDT, R_SDIO, R_USB, R_JTAG, R_EFUSE, R_CPU_LOCKUP, 200 };
+	for (size_t i = 0; i < sizeof other; i++) {
+		CHECK(bb_boot_event(other[i], false) == BB_EV_BOOT_OTHER);
 	}
-	CHECK(g.hdr.count == BB_RING);
-	CHECK(g.hdr.dropped == 1); /* boot 1 went unkept; boot 2 had been kept */
-	for (unsigned i = 0; i < BB_RING; i++) {
-		const bb_slot_t *s = bb_ring_get(&g, i);
-		CHECK(s && s->rec.boot == 6 - i && s->rev == 6 - i);
-	}
-	CHECK(bb_ring_get(&g, BB_RING) == NULL);
-	CHECK(bb_ring_pending(&g) == 4);
-
-	/* acks: a known revision once, an old or unknown one is ignored */
-	CHECK(bb_ring_ack(&g, 5));
-	CHECK(bb_ring_ack(&g, 5)); /* a repeated ack is harmless */
-	CHECK(!bb_ring_ack(&g, 1));
-	CHECK(!bb_ring_ack(&g, 0));
-	CHECK(bb_ring_pending(&g) == 3 && bb_ring_get(&g, 1)->kept);
-	/* a kept record pushed out is not a drop */
-	bb_record_t r7;
-	memset(&r7, 0, sizeof r7);
-	CHECK(bb_ring_ack(&g, 3));
-	bb_ring_push(&g, &r7);
-	CHECK(g.hdr.dropped == 1 && bb_ring_get(&g, 0)->rev == 7);
-
-	/* JSON of a ring record carries rev and kept */
-	char buf[2048];
-	bb_json_slot(buf, sizeof buf, bb_ring_get(&g, 2));
-	CHECK(json_ok(buf));
-	CHECK(strstr(buf, "\"rev\":5,\"kept\":true}"));
-	bb_json_slot(buf, sizeof buf, bb_ring_get(&g, 0));
-	CHECK(json_ok(buf) && strstr(buf, "\"source\":\"none\",\"rev\":7,\"kept\":false}"));
-
-	/* a damaged record is skipped, the rest stay */
-	((uint8_t *)&g.slot[(g.hdr.head + BB_RING - 2) % BB_RING].rec)[10] ^= 1;
-	CHECK(bb_ring_get(&g, 1) == NULL && bb_ring_get(&g, 0) && bb_ring_get(&g, 2));
-	CHECK(bb_ring_open(&g));
-	/* a damaged header empties the ring */
-	g.hdr.dropped ^= 0x100;
-	CHECK(!bb_ring_open(&g) && g.hdr.count == 0 && g.hdr.dropped == 0);
 }
 
-static void test_event_text(void)
+/* The boot token: the same across every reset of one power cycle, new after a power-on. */
+static void test_boot_token_across_resets(void)
 {
-	char buf[64];
-	const bb_event_t e = { 12, BB_EV_GNSS_SILENT, 0, 5 };
-	bb_event_text(buf, sizeof buf, &e);
-	CHECK(!strcmp(buf, "12 s GNSS_SILENT 5 s"));
+	bb_log_t g;
+	fresh(&g, 300000);
+	const uint32_t t = g.boot;
+	CHECK(t == 0x5f3a9c21 && g.first == 1 && g.next == 1 && bb_log_count(&g) == 0 && bb_log_valid(&g));
+	bb_log_push(&g, 300000, 300000, BB_EV_BOOT_POWER_ON);
+	const uint8_t kinds[] = { R_PANIC, R_INT_WDT, R_TASK_WDT, R_SW, R_DEEPSLEEP, R_BROWNOUT, R_EXT, R_WDT,
+				  R_CPU_LOCKUP };
+	uint64_t rtc = 10 * S, now;
+	for (size_t i = 0; i < sizeof kinds; i++) {
+		const int calls = s_token_calls;
+		CHECK(bb_log_open(&g, kinds[i], rtc, token, &now));
+		CHECK(g.boot == t && s_token_calls == calls); /* no new token, the RNG not even asked */
+		bb_log_push(&g, now, rtc, bb_boot_event(kinds[i], false));
+		rtc += 5 * S;
+	}
+	CHECK(bb_log_count(&g) == 1 + sizeof kinds && g.next == 2 + sizeof kinds); /* sequence numbers go on */
+	CHECK(!bb_log_open(&g, R_POWERON, rtc, token, &now)); /* even a valid-looking log after a power-on */
+	CHECK(g.boot != t && g.first == 1 && g.next == 1 && g.dropped == 0);
+	/* token 0 is never used */
+	s_next_token = 0;
+	CHECK(!bb_log_open(&g, R_POWERON, rtc, token, &now) && g.boot == 1);
+	s_next_token = 0x12345678;
+}
+
+static void test_clock(void)
+{
+	bb_log_t g;
+	uint64_t now;
+	fresh(&g, 400000); /* the boot took 0.4 s */
+	CHECK(g.at_us == 400000);
+	bb_log_clock(&g, 100 * S, 100 * S + 400000);
+	/* reset 3 s after the last update: now = 100 s + 3 s */
+	CHECK(bb_log_open(&g, R_SW, 103 * S + 400000, token, &now) && now == 103 * S);
+	/* deep sleep: the RTC timer counts it */
+	bb_log_clock(&g, 200 * S, 500 * S);
+	CHECK(bb_log_open(&g, R_DEEPSLEEP, 3500 * S, token, &now) && now == 3200 * S);
+	/* the RTC timer went back (should not happen): no gap, never back */
+	bb_log_clock(&g, 3300 * S, 3600 * S);
+	CHECK(bb_log_open(&g, R_BROWNOUT, 2 * S, token, &now) && now == 3300 * S);
+	bb_log_clock(&g, 10 * S, 3 * S); /* a smaller now does not move the clock back */
+	CHECK(g.at_us == 3300 * S && g.at_rtc_us == 3 * S);
+	/* event time: seconds since power-on, mod 65536 */
+	bb_log_push(&g, 65537 * S + 999999, 3 * S, BB_EV_GNSS_SILENT);
+	uint16_t t;
+	uint8_t code;
+	CHECK(bb_log_get(&g, g.next - 1, &t, &code) && t == 1 && code == BB_EV_GNSS_SILENT);
+	CHECK(g.at_us == 65537 * S + 999999); /* a push also updates the clock */
+}
+
+static void test_ring_overflow_and_dropped(void)
+{
+	bb_log_t g;
+	fresh(&g, 0);
+	for (int i = 0; i < BB_RING; i++) {
+		bb_log_push(&g, (uint64_t)i * S, 0, (uint8_t)(1 + i % 26));
+	}
+	CHECK(bb_log_count(&g) == 64 && g.dropped == 0 && g.first == 1);
+	for (int i = 64; i < 70; i++) {
+		bb_log_push(&g, (uint64_t)i * S, 0, (uint8_t)(1 + i % 26));
+	}
+	CHECK(bb_log_count(&g) == 64 && g.dropped == 6 && g.first == 7 && g.next == 71);
+	uint16_t t;
+	uint8_t code;
+	CHECK(!bb_log_get(&g, 6, &t, &code)); /* dropped */
+	CHECK(bb_log_get(&g, 7, &t, &code) && t == 6 && code == 7);
+	CHECK(bb_log_get(&g, 70, &t, &code) && t == 69 && code == 1 + 69 % 26);
+	uint8_t p[BB_PAYLOAD_MAX];
+	uint32_t rev;
+	CHECK(bb_log_payload(&g, p, sizeof p, &rev) == 197 && rev == 70);
+	CHECK(p[0] == 1 && p[1] == 7 && p[2] == 0 && p[3] == 0 && p[4] == 0);
+	CHECK(p[5] == 6 && p[6] == 0 && p[7] == 7);        /* event 7: t=6 LE, code 7 */
+	CHECK(p[194] == 69 && p[195] == 0 && p[196] == 18); /* event 70 */
+	CHECK(bb_log_payload(&g, p, 196, &rev) == 0);       /* does not fit */
+	/* an acknowledged ring is not full: no drop */
+	CHECK(bb_log_ack(&g, 70) && bb_log_count(&g) == 0);
+	bb_log_push(&g, 0, 0, BB_EV_HEAP_LOW);
+	CHECK(g.dropped == 6 && bb_log_count(&g) == 1);
+	CHECK(bb_log_payload(&g, p, sizeof p, &rev) == 8 && rev == 71 && p[1] == 71);
+}
+
+static void test_ack(void)
+{
+	bb_log_t g;
+	fresh(&g, 0);
+	uint8_t p[BB_PAYLOAD_MAX];
+	uint32_t rev = 0;
+	CHECK(bb_log_payload(&g, p, sizeof p, &rev) == 0); /* nothing to offer */
+	for (int i = 0; i < 5; i++) {
+		bb_log_push(&g, (uint64_t)i * S, 0, BB_EV_TABLET_JOINED);
+	}
+	CHECK(bb_log_payload(&g, p, sizeof p, &rev) == 20 && rev == 5); /* the tablet reads 1..5 */
+	bb_log_push(&g, 9 * S, 0, BB_EV_TABLET_LEFT);                    /* 6 and 7 arrive after the GET */
+	bb_log_push(&g, 9 * S, 0, BB_EV_MOUNT_LEARNED);
+	CHECK(bb_log_ack(&g, 5) && bb_log_count(&g) == 2 && g.first == 6); /* partial ack: 6, 7 stay */
+	CHECK(!bb_log_ack(&g, 5) && bb_log_count(&g) == 2);  /* repeated: ignored */
+	CHECK(!bb_log_ack(&g, 3) && bb_log_count(&g) == 2);  /* older: ignored */
+	CHECK(!bb_log_ack(&g, 8) && bb_log_count(&g) == 2);  /* not given out yet: ignored */
+	CHECK(bb_log_payload(&g, p, sizeof p, &rev) == 11 && rev == 7 && p[1] == 6);
+	CHECK(p[7] == BB_EV_TABLET_LEFT && p[10] == BB_EV_MOUNT_LEARNED);
+	CHECK(bb_log_ack(&g, 7) && bb_log_count(&g) == 0 && bb_log_valid(&g));
+}
+
+static void test_seal_damage(void)
+{
+	bb_log_t g;
+	uint64_t now;
+	fresh(&g, 0);
+	bb_log_push(&g, S, 0, BB_EV_IMU_SILENT);
+	const uint32_t t = g.boot;
+	for (size_t i = 0; i < sizeof g; i += 7) {
+		bb_log_t d = g;
+		((uint8_t *)&d)[i] ^= 0x10;
+		CHECK(!bb_log_valid(&d));
+		CHECK(!bb_log_open(&d, R_PANIC, S, token, &now)); /* damaged: a new log, a new token */
+		CHECK(d.boot != t && bb_log_count(&d) == 0 && bb_log_valid(&d));
+	}
+	/* a sealed log with impossible counters is not used either */
+	bb_log_t d = g;
+	d.next = d.first + BB_RING + 1;
+	rtc_seal(&d, sizeof d, BB_LOG_MAGIC);
+	CHECK(!bb_log_valid(&d));
+}
+
+static bb_tick_t tick(void)
+{
+	return (bb_tick_t){ .gnss_age_s = BB_AGE_NONE, .imu_age_s = BB_AGE_NONE, .temp_c10 = BB_TEMP_NONE,
+			    .heap_kb = 100 };
+}
+
+static void test_detect(void)
+{
+	bb_detect_t d = { 0 };
+	uint8_t c[4];
+	bb_tick_t in = tick();
+	CHECK(bb_detect(&d, &in, c, 4) == 0); /* never seen: not silent */
+	in.gnss_age_s = 4;
+	CHECK(bb_detect(&d, &in, c, 4) == 0);
+	in.gnss_age_s = 5;
+	CHECK(bb_detect(&d, &in, c, 4) == 1 && c[0] == BB_EV_GNSS_SILENT);
+	in.gnss_age_s = 9;
+	CHECK(bb_detect(&d, &in, c, 4) == 0); /* once */
+	in.gnss_age_s = 2;
+	CHECK(bb_detect(&d, &in, c, 4) == 0); /* hysteresis */
+	in.gnss_age_s = 0;
+	CHECK(bb_detect(&d, &in, c, 4) == 1 && c[0] == BB_EV_GNSS_BACK);
+	in.gnss_off = true; /* asleep or safe mode: no verdict */
+	in.gnss_age_s = 60;
+	CHECK(bb_detect(&d, &in, c, 4) == 0);
+
+	in = tick();
+	in.imu_age_s = 2;
+	CHECK(bb_detect(&d, &in, c, 4) == 1 && c[0] == BB_EV_IMU_SILENT);
+	in.imu_age_s = 1;
+	CHECK(bb_detect(&d, &in, c, 4) == 0);
+	in.imu_age_s = 0;
+	CHECK(bb_detect(&d, &in, c, 4) == 1 && c[0] == BB_EV_IMU_BACK);
+	in.imu_off = true;
+	in.imu_age_s = 30;
+	CHECK(bb_detect(&d, &in, c, 4) == 0);
+
+	in = tick();
+	in.temp_c10 = 699;
+	CHECK(bb_detect(&d, &in, c, 4) == 0);
+	in.temp_c10 = 700;
+	CHECK(bb_detect(&d, &in, c, 4) == 1 && c[0] == BB_EV_TEMP_HIGH);
+	in.temp_c10 = 800;
+	CHECK(bb_detect(&d, &in, c, 4) == 0);
+	in.temp_c10 = 650; /* not below the normal mark yet */
+	CHECK(bb_detect(&d, &in, c, 4) == 0);
+	in.temp_c10 = 649;
+	CHECK(bb_detect(&d, &in, c, 4) == 1 && c[0] == BB_EV_TEMP_NORMAL);
+	in.temp_c10 = BB_TEMP_NONE;
+	CHECK(bb_detect(&d, &in, c, 4) == 0);
+
+	in = tick();
+	in.heap_kb = 15;
+	CHECK(bb_detect(&d, &in, c, 4) == 1 && c[0] == BB_EV_HEAP_LOW);
+	in.heap_kb = 20;
+	CHECK(bb_detect(&d, &in, c, 4) == 0);
+	in.heap_kb = 24;
+	CHECK(bb_detect(&d, &in, c, 4) == 1 && c[0] == BB_EV_HEAP_BACK);
+
+	/* several at once, and max respected */
+	bb_detect_t e = { 0 };
+	in = (bb_tick_t){ .gnss_age_s = 10, .imu_age_s = 10, .temp_c10 = 900, .heap_kb = 1 };
+	CHECK(bb_detect(&e, &in, c, 4) == 4);
+	bb_detect_t f = { 0 };
+	CHECK(bb_detect(&f, &in, c, 2) == 2);
 }
 
 int main(void)
 {
-	test_sizes();
-	test_gnss_silent_and_back();
-	test_imu_silent_and_back();
-	test_temperature_levels();
-	test_heap();
-	test_names();
-	test_summary();
-	test_json();
-	test_event_text();
-	test_ring();
+	test_layout_and_names();
+	test_boot_events();
+	test_boot_token_across_resets();
+	test_clock();
+	test_ring_overflow_and_dropped();
+	test_ack();
+	test_seal_damage();
+	test_detect();
 	if (s_fail) {
-		fprintf(stderr, "blackbox_host_test: %d failed\n", s_fail);
+		fprintf(stderr, "blackbox: %d check(s) failed\n", s_fail);
 		return 1;
 	}
-	printf("blackbox_host_test: all passed\n");
+	puts("blackbox: event codes, boot token across resets, clock, ring overflow, acks, seal damage, detection passed");
 	return 0;
 }

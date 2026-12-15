@@ -4,10 +4,12 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include "esp_mac.h"
 #include "esp_timer.h"
 #include "flash_count.h"
 #include "fusion_settings.h"
+#include "keep.h"
 #include "sdkconfig.h"
 #if CONFIG_GNSS_FUSION
 #include "gnss_fusion.h"
@@ -101,12 +103,19 @@ static void line(text_t *text, const char *format, ...)
 }
 
 #if CONFIG_GNSS_FUSION
+/* A measured value: %.6g, or "-" when not known. */
 static void number(text_t *text, const char *key, bool known, double value)
 {
     if (!known || !isfinite(value)) line(text, "%s=-\n", key);
     else line(text, "%s=%.6g\n", key, value);
 }
 
+/* A count or a whole number of milliseconds: every digit (%.6g would print 1.23457e+06). */
+static void integer(text_t *text, const char *key, bool known, double value)
+{
+    if (!known || !isfinite(value)) line(text, "%s=-\n", key);
+    else line(text, "%s=%.0f\n", key, value);
+}
 #endif
 
 static esp_err_t status_get(httpd_req_t *req)
@@ -121,34 +130,34 @@ static esp_err_t status_get(httpd_req_t *req)
     gnss_fusion_status_t st;
     gnss_fusion_status_get(&st);
     const bool have = st.available;
-    number(&text, "age_ms", have, (now - st.at_us) / 1000.0);
+    integer(&text, "age_ms", have, (double)((now - st.at_us) / 1000));
     line(&text, "imu=%s\n", have ? st.imu : "none");
     if (have) line(&text, "imu_addr=0x%02x\nimu_who_am_i=0x%02x\n", st.addr, st.who_am_i);
     else line(&text, "imu_addr=-\nimu_who_am_i=-\n");
     number(&text, "imu_rate_hz", have, st.rate_hz);
-    number(&text, "imu_sample_age_ms", have && st.sample_us != 0, (now - st.sample_us) / 1000.0);
-    number(&text, "imu_samples", have, st.samples);
-    number(&text, "imu_overruns", have, st.overruns);
-    number(&text, "imu_i2c_errors", have, st.i2c_errors);
-    number(&text, "imu_fifo_stalls", have, st.stalls);
-    number(&text, "imu_recoveries", have, st.recoveries);
+    integer(&text, "imu_sample_age_ms", have && st.sample_us != 0, (double)((now - st.sample_us) / 1000));
+    integer(&text, "imu_samples", have, st.samples);
+    integer(&text, "imu_overruns", have, st.overruns);
+    integer(&text, "imu_i2c_errors", have, st.i2c_errors);
+    integer(&text, "imu_fifo_stalls", have, st.stalls);
+    integer(&text, "imu_recoveries", have, st.recoveries);
     number(&text, "imu_temp_c", have && st.temp_c10 != INT16_MIN, st.temp_c10 / 10.0);
     line(&text, "mode=%s\nforce_raw=%d\nfilter_running=%d\n",
          have ? st.mode : "raw", have && st.force_raw, have && st.running);
-    number(&text, "gnss_accepted", have, st.accepted);
-    number(&text, "gnss_rejected", have, st.rejected);
-    number(&text, "gnss_rejects_in_row", have, st.rejects_in_row);
+    integer(&text, "gnss_accepted", have, st.accepted);
+    integer(&text, "gnss_rejected", have, st.rejected);
+    integer(&text, "gnss_rejects_in_row", have, st.rejects_in_row);
     number(&text, "nis_avg", have && st.metrics_valid, st.nis);
     number(&text, "sigma_pos_m", have && st.metrics_valid, st.sigma_pos);
     number(&text, "sigma_hdg_deg", have && st.metrics_valid, st.sigma_hdg);
     number(&text, "bias_w_dps", have && st.metrics_valid, st.bias_w);
     number(&text, "bias_f_ms2", have && st.metrics_valid, st.bias_f);
     line(&text, "still=%d\nmount=%s\n", have && st.still, have ? st.mount : "none");
-    number(&text, "mount_windows", have, st.mount_windows);
-    if (have && ((st.mount[0] == 'l' && st.mount[1] == 'e') || st.mount[0] == 'r'))
+    integer(&text, "mount_windows", have, st.mount_windows);
+    if (have && (!strcmp(st.mount, "learned") || !strcmp(st.mount, "restored")))
         line(&text, "mount_ypr_deg=%.6g %.6g %.6g\n", (double)st.ypr[0], (double)st.ypr[1], (double)st.ypr[2]);
     else line(&text, "mount_ypr_deg=-\n");
-    number(&text, "busy_max_ms", have, st.busy_max_ms);
+    integer(&text, "busy_max_ms", have, roundf(st.busy_max_ms));
 #else
     (void)now;
     line(&text, "age_ms=-\nimu=none\nimu_addr=-\nimu_who_am_i=-\nimu_rate_hz=-\n"
@@ -161,8 +170,11 @@ static esp_err_t status_get(httpd_req_t *req)
     flash_count_t flash;
     flash_count_get(&flash);
     line(&text, "flash_writes=%lu\nflash_writes_ota=%lu\n", (unsigned long)flash.writes, (unsigned long)flash.writes_ota);
-    /* Keep/event-log support is a separate unfinished track; do not invent queue counts. */
-    line(&text, "keep_pending=-\nkeep_want=-\nkeep_dropped=-\n");
+    unsigned pending;
+    bool want;
+    uint32_t dropped;
+    keep_counts(&pending, &want, &dropped);
+    line(&text, "keep_pending=%u\nkeep_want=%d\nkeep_dropped=%lu\n", pending, want, (unsigned long)dropped);
     const esp_err_t result = text.ok ? reply(req, "200 OK", text.body) : httpd_resp_send_500(req);
     free(text.body);
     return result;

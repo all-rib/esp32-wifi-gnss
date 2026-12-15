@@ -27,7 +27,10 @@
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "bb_events.h"
 #include "fusion.h"
+#include "keep.h"
+#include "mount_payload.h"
 #include "nmea_fused.h"
 #include "reset_ctl.h"
 #include "rtc_seal.h"
@@ -56,7 +59,7 @@
 #define PAIR_MAX 128             /* GNSS_NMEA_MAX_SENTENCE_LEN */
 #define REWRITE_WAIT_MS 30       /* the publisher sends the pair raw if the task takes longer */
 #define G0 9.80665f
-#define MOUNT_RTC_MAGIC 0x4d4e5432u /* "MNT2" */
+#define MOUNT_RTC_MAGIC 0x4d4e5433u /* "MNT3": change it with the layout */
 
 static const char *TAG = "fusion";
 
@@ -65,31 +68,29 @@ typedef struct {
 	uint8_t p[NAV_PVT_LEN];
 } pvt_msg_t;
 
-/* What the tablet should be offered for the mount (/keep, kind imu.mount, Phase 4A). */
-enum {
-	MOUNT_KEEP_NONE,   /* nothing: no mount, or the tablet has it */
-	MOUNT_KEEP_WAIT,   /* converged: offered once it stayed in use MOUNT_KEEP_AFTER_S */
-	MOUNT_KEEP_VALUE,  /* offer the mount (rows) as revision rev */
-	MOUNT_KEEP_FORGET, /* offer "-" (the mount was dropped) as revision rev */
-};
-
 /*
  * The mount in RTC memory, sealed (rtc_seal.h): a deep sleep, a crash, a watchdog reset or a
- * software restart keep it; a power-on loses it (the tablet gives it back through /keep, or the
- * filter learns it again while driving). Nothing is in flash. 52 bytes.
+ * software restart keep it; a power-on loses it (the tablet gives it back through /keep, kind
+ * imu.mount, or the filter learns it again while driving). Nothing is in flash. 48 bytes.
  */
 typedef struct {
 	uint32_t magic;
-	uint8_t known; /* 1 = rows hold the mount in use */
-	uint8_t keep;  /* MOUNT_KEEP_* */
-	uint8_t reserved[2];
-	uint32_t rev;  /* revision of the latest offer; counts up since power-on */
-	float rows[9]; /* forward/left/up in board axes */
+	uint8_t known;    /* 1 = rows hold the mount in use */
+	uint8_t restored; /* 1 = the tablet gave it back (/keep put); 0 = learned on this antenna */
+	uint8_t offer;    /* 1 = learned, offered to the tablet once it stayed in use MOUNT_KEEP_AFTER_S */
+	uint8_t reserved;
+	float rows[9];    /* forward/left/up in board axes */
 	uint32_t crc;
 } mount_rtc_t;
 RTC_SEAL_LAYOUT(mount_rtc_t);
 
-static RTC_NOINIT_ATTR mount_rtc_t s_mount; /* fusion task only */
+static RTC_NOINIT_ATTR mount_rtc_t s_mount;
+/* s_mount and s_mount_apply: written by the task and by a /keep restore (HTTP task) */
+static portMUX_TYPE s_mount_lock = portMUX_INITIALIZER_UNLOCKED;
+static bool s_mount_apply; /* a mount the tablet gave back waits for the task to use it */
+#if CONFIG_POWER_TEST_HOOKS
+static volatile bool s_test_mount; /* bench: take a fixed mount as if it had just converged */
+#endif
 
 /* One pair handed from the publisher to the task (under s_lock). */
 typedef struct {
@@ -131,8 +132,6 @@ static int s_last_mode = -1;
 static uint32_t s_samples, s_faults, s_steps, s_rewrites;
 static volatile uint32_t s_samples_total; /* never reset: the black box's liveness counter */
 static volatile int16_t s_temp_c10 = INT16_MIN;
-static portMUX_TYPE s_utc_lock = portMUX_INITIALIZER_UNLOCKED;
-static uint32_t s_utc, s_utc_at_s; /* last valid NAV-PVT UTC (Unix s) and the uptime it arrived */
 static int64_t s_busy_us, s_busy_max_us;
 
 #define SETTINGS_RTC_MAGIC 0x46535431u /* FST1; change with the catalog/layout */
@@ -443,65 +442,157 @@ static esp_err_t imu_temp(int16_t *c10)
 
 #endif
 
-/* --- mount in RTC memory --------------------------------------------------------------------- */
+/* --- mount in RTC memory, and /keep ------------------------------------------------------------- */
 
 static void mount_seal(void)
 {
 	rtc_seal(&s_mount, sizeof s_mount, MOUNT_RTC_MAGIC);
 }
 
-/* At the fusion's start: the mount kept in RTC memory, if any. After a power-on: none, fresh state. */
-static bool mount_load(float rows[9])
+/* Caller holds s_mount_lock. RTC garbage (a power-on) becomes "no mount". */
+static void mount_check(void)
 {
-	if (!rtc_sealed(&s_mount, sizeof s_mount, MOUNT_RTC_MAGIC) || s_mount.keep > MOUNT_KEEP_FORGET) {
+	if (!rtc_sealed(&s_mount, sizeof s_mount, MOUNT_RTC_MAGIC) || s_mount.known > 1 || s_mount.restored > 1 ||
+	    s_mount.offer > 1) {
 		memset(&s_mount, 0, sizeof s_mount);
 		mount_seal();
+	}
+}
+
+/*
+ * When the filter (re)starts: the mount kept in RTC memory, if any, including one the tablet just
+ * gave back. *offer (may be NULL): it was learned here and not offered to the tablet yet.
+ */
+static bool mount_load(float rows[9], bool *offer)
+{
+	taskENTER_CRITICAL(&s_mount_lock);
+	mount_check();
+	bool known = s_mount.known;
+	for (int i = 0; known && i < 9; i++) {
+		known = isfinite(s_mount.rows[i]);
+	}
+	if (known) {
+		memcpy(rows, s_mount.rows, sizeof s_mount.rows);
+	}
+	const bool restored = known && s_mount.restored, learned_not_offered = known && s_mount.offer;
+	s_mount_apply = false; /* the caller starts the filter with it */
+	taskEXIT_CRITICAL(&s_mount_lock);
+	s_mount_restored = restored;
+	if (offer) {
+		*offer = learned_not_offered;
+	}
+	return known;
+}
+
+/*
+ * The filter's mount converged (rows): kept, offered to the tablet once it stayed in use
+ * MOUNT_KEEP_AFTER_S. False when a mount the tablet gave back came first: that one is used.
+ */
+static bool mount_learned(const float rows[9])
+{
+	taskENTER_CRITICAL(&s_mount_lock);
+	const bool tablet_first = s_mount_apply;
+	if (!tablet_first) {
+		s_mount.known = 1;
+		s_mount.restored = 0;
+		s_mount.offer = 1;
+		memcpy(s_mount.rows, rows, sizeof s_mount.rows);
+		mount_seal();
+	}
+	taskEXIT_CRITICAL(&s_mount_lock);
+	if (tablet_first) {
+		ESP_LOGI(TAG, "mount converged, but the tablet gave one back first: using the tablet's");
 		return false;
 	}
-	if (!s_mount.known) {
-		return false;
-	}
-	for (int i = 0; i < 9; i++) {
-		if (!isfinite(s_mount.rows[i])) {
-			return false;
-		}
-	}
-	memcpy(rows, s_mount.rows, sizeof s_mount.rows);
+	s_mount_restored = false;
+	bb_event(BB_EV_MOUNT_LEARNED);
+	ESP_LOGI(TAG, "mount kept in RTC memory; offered to the tablet if still in use after %.0f s", MOUNT_KEEP_AFTER_S);
 	return true;
 }
 
-/* The filter's mount converged (rows), or the health monitor dropped it (NULL). */
-static void mount_keep(const float rows[9])
+/* The health monitor dropped the mount, or a re-learn was asked: forget it, and ask the tablet to. */
+static void mount_forget(const char *why)
 {
-    s_mount_restored = false;
-	if (rows) {
-		s_mount.known = 1;
-		s_mount.keep = MOUNT_KEEP_WAIT;
-		memcpy(s_mount.rows, rows, sizeof s_mount.rows);
-	} else {
-		s_mount.known = 0;
-		s_mount.keep = MOUNT_KEEP_FORGET;
-		s_mount.rev++;
-		memset(s_mount.rows, 0, sizeof s_mount.rows);
-	}
+	taskENTER_CRITICAL(&s_mount_lock);
+	mount_check();
+	const bool had = s_mount.known;
+	memset(&s_mount, 0, sizeof s_mount);
 	mount_seal();
-	if (rows) {
-		ESP_LOGI(TAG, "mount kept in RTC memory; offered to the tablet if still in use after %.0f s",
-			 MOUNT_KEEP_AFTER_S);
-	} else {
-		ESP_LOGI(TAG, "mount forgotten in RTC memory; the tablet is asked to forget it (rev %u)",
-			 (unsigned)s_mount.rev);
+	s_mount_apply = false;
+	taskEXIT_CRITICAL(&s_mount_lock);
+	s_mount_restored = false;
+	if (had) {
+		bb_event(BB_EV_MOUNT_DROPPED);
+	}
+	ESP_LOGI(TAG, "mount forgotten (%s); the tablet is asked to forget it too", why);
+	keep_offer(KEEP_IMU_MOUNT, NULL, 0);
+}
+
+/* The learned mount stayed in use MOUNT_KEEP_AFTER_S: offer it to the tablet (/keep imu.mount). */
+static void mount_offer(void)
+{
+	float rows[9];
+	taskENTER_CRITICAL(&s_mount_lock);
+	const bool offer = s_mount.known && s_mount.offer && !s_mount.restored;
+	if (offer) {
+		memcpy(rows, s_mount.rows, sizeof rows);
+		s_mount.offer = 0;
+		mount_seal();
+	}
+	taskEXIT_CRITICAL(&s_mount_lock);
+	if (offer) {
+		uint8_t p[MOUNT_PAYLOAD_LEN];
+		mount_payload_encode(rows, p);
+		keep_offer(KEEP_IMU_MOUNT, p, sizeof p);
 	}
 }
 
-/* The converged mount stayed in use MOUNT_KEEP_AFTER_S: offer it to the tablet (/keep, Phase 4A). */
-static void mount_offer(void)
+/* A mount the tablet gave back, waiting for the task (caller holds s_lock: the filter restarts). */
+static bool mount_take_restored(float rows[9])
 {
-	s_mount.keep = MOUNT_KEEP_VALUE;
-	s_mount.rev++;
-	mount_seal();
-	ESP_LOGI(TAG, "mount offered to the tablet (imu.mount rev %u)", (unsigned)s_mount.rev);
+	taskENTER_CRITICAL(&s_mount_lock);
+	const bool take = s_mount_apply && s_mount.known;
+	if (take) {
+		memcpy(rows, s_mount.rows, sizeof s_mount.rows);
+	}
+	s_mount_apply = false;
+	taskEXIT_CRITICAL(&s_mount_lock);
+	return take;
 }
+
+bool gnss_fusion_mount_restore(const uint8_t *data, size_t len)
+{
+	float rows[9];
+	if (!mount_payload_decode(data, len, rows)) {
+		ESP_LOGW(TAG, "mount from the tablet not used: not a valid imu.mount payload (%u bytes)", (unsigned)len);
+		return false;
+	}
+	taskENTER_CRITICAL(&s_mount_lock);
+	mount_check();
+	const bool take = !s_mount.known; /* a mount learned here before the restore wins */
+	if (take) {
+		s_mount.known = 1;
+		s_mount.restored = 1;
+		s_mount.offer = 0;
+		memcpy(s_mount.rows, rows, sizeof rows);
+		mount_seal();
+		s_mount_apply = true; /* the task restarts the filter with it */
+	}
+	taskEXIT_CRITICAL(&s_mount_lock);
+	ESP_LOGI(TAG, "%s", take ? "mount restored from the tablet" : "mount from the tablet not used: one was learned here first");
+	return take;
+}
+
+#if CONFIG_POWER_TEST_HOOKS
+esp_err_t gnss_fusion_test_mount(void)
+{
+	if (!s_active || !s_f) {
+		return ESP_ERR_INVALID_STATE;
+	}
+	s_test_mount = true;
+	return ESP_OK;
+}
+#endif
 
 static uint32_t rd_u32(const uint8_t *p)
 {
@@ -517,32 +608,11 @@ static int32_t rd_i32(const uint8_t *p)
 	return v;
 }
 
-/* Days from 1970-01-01 to a calendar date (H. Hinnant's days_from_civil). */
-static int32_t days_from_civil(int y, unsigned m, unsigned d)
-{
-	y -= m <= 2;
-	const int era = (y >= 0 ? y : y - 399) / 400;
-	const unsigned yoe = (unsigned)(y - era * 400);
-	const unsigned doy = (153 * (m > 2 ? m - 3 : m + 9) + 2) / 5 + d - 1;
-	const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-	return era * 146097 + (int32_t)doe - 719468;
-}
-
 /* NAV-PVT -> filter (caller holds s_lock). */
 static void handle_pvt(const pvt_msg_t *m)
 {
 	const uint8_t *b = m->p;
 	const double t_rx = (double)m->rx_us / 1e6;
-	if ((b[11] & 0x03) == 0x03) { /* validDate and validTime: UTC for the black box */
-		const int year = b[4] | b[5] << 8;
-		const int32_t days = days_from_civil(year, b[6], b[7]);
-		if (days > 0) {
-			taskENTER_CRITICAL(&s_utc_lock);
-			s_utc = (uint32_t)days * 86400u + (uint32_t)((b[8] * 60 + b[9]) * 60 + b[10]);
-			s_utc_at_s = (uint32_t)(m->rx_us / 1000000);
-			taskEXIT_CRITICAL(&s_utc_lock);
-		}
-	}
 	if (b[11] & 0x02) { /* validTime: remember this epoch's UTC time of day for the NMEA pairs */
 		const double ms = ((b[8] * 60 + b[9]) * 60 + b[10]) * 1000.0 + rd_i32(b + 16) / 1e6;
 		int32_t tod = (int32_t)lround(ms / 10) * 10;
@@ -582,7 +652,7 @@ static void power_service(void)
     xSemaphoreTake(s_lock, portMAX_DELAY);
     if (err == ESP_OK && target == FUSION_POWER_ACTIVE) {
         float rows[9];
-        const bool mounted = mount_load(rows);
+        const bool mounted = mount_load(rows, NULL);
         count_filter_before_reset();
         runtime_init(s_f, mounted ? rows : NULL);
         memset(&s_fill, 0, sizeof s_fill);
@@ -686,10 +756,13 @@ static void control_service(void)
         s_settings_rtc.params = s_params;
         s_settings_rtc.raw = s_force_raw;
         rtc_seal(&s_settings_rtc, sizeof s_settings_rtc, SETTINGS_RTC_MAGIC);
-        if (q.command == FC_MOUNT_RELEARN) mount_keep(NULL);
+        if (q.command == FC_MOUNT_RELEARN) {
+            keep_unwant(KEEP_IMU_MOUNT); /* the old mount must not come back from the tablet */
+            mount_forget("re-learn asked");
+        }
         if (restart) {
             float rows[9];
-            const bool mounted = mount_load(rows);
+            const bool mounted = mount_load(rows, NULL);
             count_filter_before_reset();
             runtime_init(s_f, mounted ? rows : NULL);
             xQueueReset(s_pvt_q);
@@ -830,14 +903,14 @@ static void fusion_task(void *arg)
 		return;
 	}
 	float rows[9];
-	const bool have_mount = mount_load(rows);
+	bool offer = false;
+	const bool have_mount = mount_load(rows, &offer);
 	runtime_init(f, have_mount ? rows : NULL);
-    s_mount_restored = have_mount;
 	xSemaphoreTake(s_lock, portMAX_DELAY);
 	s_f = f;
 	xSemaphoreGive(s_lock);
 	ESP_LOGI(TAG, "%s found, mount %s; filter %u bytes, free heap %u", IMU_NAME,
-		 have_mount ? "from RTC memory" : "not known yet (found while driving)", (unsigned)sizeof *f,
+		 !have_mount ? "not known yet (found while driving)" : s_mount_restored ? "from the tablet (RTC memory)" : "from RTC memory", (unsigned)sizeof *f,
 		 (unsigned)esp_get_free_heap_size());
 	s_active = true;
     status_publish();
@@ -847,7 +920,7 @@ static void fusion_task(void *arg)
 
 	const double t_start = now_s();
 	/* a mount kept in RTC memory that was still waiting for its offer waits again from here */
-	double offer_at = have_mount && s_mount.keep == MOUNT_KEEP_WAIT ? t_start + MOUNT_KEEP_AFTER_S : 0;
+	double offer_at = offer ? t_start + MOUNT_KEEP_AFTER_S : 0;
 	double next_stats = t_start + STATS_EVERY_S, next_temp = t_start;
 	const TickType_t period = pdMS_TO_TICKS(IMU_PERIOD_MS) > 0 ? pdMS_TO_TICKS(IMU_PERIOD_MS) : 1;
 	TickType_t next = xTaskGetTickCount() + period;
@@ -892,7 +965,25 @@ static void fusion_task(void *arg)
             if (!s_power_paused) handle_pvt(&m);
 		}
 		imu_poll(late);
-        const int ev = s_power_paused ? 0 : fusion_mount_event(s_f, rows);
+		bool injected = false;
+		if (!s_power_paused && mount_take_restored(rows)) {
+			/* the tablet gave the mount back: the filter starts again with it (it ran on GNSS) */
+			count_filter_before_reset();
+			runtime_init(s_f, rows);
+			s_mount_restored = true;
+			offer_at = 0;
+		}
+#if CONFIG_POWER_TEST_HOOKS
+		if (s_test_mount && !s_power_paused) {
+			static const float TEST_ROWS[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
+			s_test_mount = false;
+			memcpy(rows, TEST_ROWS, sizeof rows);
+			count_filter_before_reset();
+			runtime_init(s_f, rows);
+			injected = true;
+		}
+#endif
+		const int ev = injected ? 1 : s_power_paused ? 0 : fusion_mount_event(s_f, rows);
 		const int mount_ok = s_f->mount_ok;
 		xSemaphoreGive(s_lock);
 		const int64_t busy = esp_timer_get_time() - t0;
@@ -903,17 +994,16 @@ static void fusion_task(void *arg)
 
 		const double t = now_s();
 		if (ev > 0) {
-			ESP_LOGI(TAG, "mount converged");
-			mount_keep(rows);
-			offer_at = t + MOUNT_KEEP_AFTER_S;
+			ESP_LOGI(TAG, "%s", injected ? "mount injected (bench test hook)" : "mount converged");
+			offer_at = mount_learned(rows) ? t + MOUNT_KEEP_AFTER_S : 0;
 		} else if (ev < 0) {
 			ESP_LOGW(TAG, "mount dropped (forward bias): finding it again while driving");
 			offer_at = 0;
-			mount_keep(NULL);
+			mount_forget("dropped by the health monitor");
 		}
 		if (offer_at > 0 && t >= offer_at) {
 			offer_at = 0;
-			if (mount_ok && s_mount.keep == MOUNT_KEEP_WAIT) {
+			if (mount_ok) {
 				mount_offer();
 			}
 		}
@@ -1040,14 +1130,6 @@ uint32_t gnss_fusion_imu_samples(void)
 int16_t gnss_fusion_temp_c10(void)
 {
 	return s_temp_c10;
-}
-
-uint32_t gnss_fusion_utc(void)
-{
-	taskENTER_CRITICAL(&s_utc_lock);
-	const uint32_t utc = s_utc, at = s_utc_at_s;
-	taskEXIT_CRITICAL(&s_utc_lock);
-	return utc ? utc + (uint32_t)(esp_timer_get_time() / 1000000) - at : 0;
 }
 
 void gnss_fusion_power_status(fusion_power_status_t *st)

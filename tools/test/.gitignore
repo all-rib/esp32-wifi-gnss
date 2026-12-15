@@ -5,3 +5,4 @@ reset_policy_host_test
 blackbox_host_test
 mpu_variant_host_test
 flash_count_host_test
+keep_host_test

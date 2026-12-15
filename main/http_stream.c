@@ -43,6 +43,7 @@
 #include "http_stream.h"
 #include "http_util.h"
 #include "fusion_http.h"
+#include "keep.h"
 #include "log_stream.h"
 #include "ota_update.h"
 #include "stream_pacing.h"
@@ -413,10 +414,15 @@ static esp_err_t info_get_handler(httpd_req_t *req)
 {
 	uint8_t base_mac[6] = { 0 };
 	uint8_t ap_mac[6] = { 0 };
-	char body[192];
+	char body[224];
+	unsigned keep_pending;
+	bool keep_want;
+	uint32_t keep_dropped;
 
 	const esp_err_t base_err = esp_read_mac(base_mac, ESP_MAC_WIFI_STA);
 	const esp_err_t ap_err = esp_read_mac(ap_mac, ESP_MAC_WIFI_SOFTAP);
+
+	keep_counts(&keep_pending, &keep_want, &keep_dropped); /* /keep: the tablet reads it when asked */
 
 	if (base_err != ESP_OK || ap_err != ESP_OK) {
 		ESP_LOGE(TAG, "failed to read MAC addresses: base=%s ap=%s",
@@ -430,10 +436,12 @@ static esp_err_t info_get_handler(httpd_req_t *req)
 		 sizeof(body),
 		 "mac=%02x:%02x:%02x:%02x:%02x:%02x\n"
 		 "mac_ap=%02x:%02x:%02x:%02x:%02x:%02x\n"
-		 "version=%s\n",
+		 "version=%s\n"
+		 "keep_pending=%u\n"
+		 "keep_want=%d\n",
 		 base_mac[0], base_mac[1], base_mac[2], base_mac[3], base_mac[4], base_mac[5],
 		 ap_mac[0], ap_mac[1], ap_mac[2], ap_mac[3], ap_mac[4], ap_mac[5],
-		 app_version_string());
+		 app_version_string(), keep_pending, keep_want ? 1 : 0);
 
 	httpd_resp_set_type(req, "text/plain");
 	return httpd_resp_sendstr(req, body);
@@ -565,13 +573,19 @@ static const httpd_uri_t gnss_config_post_uri = {
 #define GNSS_SATS_WAIT_MS 1500
 
 static esp_err_t gnss_settings_send(httpd_req_t *req, const char *status_line,
-				    const gnss_settings_snapshot_t *snapshot)
+				    gnss_settings_snapshot_t *snapshot)
 {
 	char *body = malloc(GNSS_SETTINGS_TEXT_MAX);
 	if (body == NULL) {
 		return httpd_resp_send_500(req);
 	}
 
+	/* contract 1.1: /keep status lines next to module, rate_hz and fix_hz */
+	unsigned pending;
+	uint32_t dropped;
+	keep_counts(&pending, &snapshot->keep_want, &dropped);
+	snapshot->keep_pending = pending;
+	snapshot->keep_lines = true;
 	const size_t len = gnss_settings_format(body, GNSS_SETTINGS_TEXT_MAX, snapshot);
 	esp_err_t err;
 	if (len == 0) {
@@ -942,15 +956,15 @@ esp_err_t http_stream_stack_init(void)
 	 */
 	config.lru_purge_enable = false;
 	/*
-	 * Fifteen handlers are registered below (/stream, /view, /write,
-	 * /gnss/loopback, /info, GET+POST /gnss/config, GET+POST /gnss/settings,
-	 * four OTA routes, /log, /blackbox), plus /power, /power/status and /gnss/sats. One spare: raise
-	 * this with the next route, or ESP_ERROR_CHECK trips at boot.
+	 * Twenty-three handlers are registered below: /stream, /view, /write, /gnss/loopback, /info,
+	 * GET+POST /gnss/config, GET+POST /gnss/settings, /gnss/sats, GET+POST /fusion/settings,
+	 * /fusion/status, GET+POST /keep, four OTA routes, /log, /blackbox, /power, /power/status.
+	 * One spare: raise this with the next route, or ESP_ERROR_CHECK trips at boot.
 	 */
 #if CONFIG_POWER_TEST_HOOKS
-	config.max_uri_handlers = 23; /* plus POST /test (bench test builds only) */
+	config.max_uri_handlers = 25; /* plus POST /test (bench test builds only) */
 #else
-	config.max_uri_handlers = 22; /* includes the three fusion handlers */
+	config.max_uri_handlers = 24;
 #endif
 	config.max_open_sockets = CONFIG_STREAM_MAX_HTTP_CLIENTS + 4;
 
@@ -969,6 +983,7 @@ esp_err_t http_stream_stack_init(void)
 	ESP_ERROR_CHECK(httpd_register_uri_handler(server, &gnss_settings_post_uri));
 	ESP_ERROR_CHECK(httpd_register_uri_handler(server, &gnss_sats_get_uri));
 	ESP_ERROR_CHECK(fusion_http_register(server));
+	ESP_ERROR_CHECK(keep_register_http_handlers(server));
 	ESP_ERROR_CHECK(httpd_register_err_handler(server, HTTPD_404_NOT_FOUND, http_not_found_handler));
 	ESP_ERROR_CHECK(ota_update_register_http_handlers(server));
 	ESP_ERROR_CHECK(log_stream_register_http_handlers(server));

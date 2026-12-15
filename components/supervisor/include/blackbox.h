@@ -1,41 +1,39 @@
 #pragma once
 /*
- * Black box: how each boot ended, and the antenna's state just before, recorded without anyone
- * watching and read later over Wi-Fi (GET /blackbox) or in the boot log.
+ * Black box: a log of small events (bb_events.h), kept in RTC memory until the tablet keeps them
+ * through /keep (kind bb.events, docs/antenna-state-contract.md), and the boot token and clock that
+ * /keep uses. Nothing goes to flash and nothing else is recorded: a power-on loses what the tablet
+ * has not kept, and without the tablet there is no way to read it anyway.
  *
- * - Every second a snapshot (temperature, heap, Wi-Fi, GNSS and IMU data age, clock) goes into a
- *   ring in RTC memory, which survives a crash, a watchdog reset, a brownout reset, a software
- *   restart and deep sleep. Nothing goes to flash: a power cut loses what the tablet has not kept.
- * - A crash leaves its cause, PC, backtrace and task in RTC memory (ESP-IDF's panic handler is
- *   wrapped). The task watchdog leaves the names of the tasks that stopped feeding it.
- * - At the next boot one record of how the previous boot ended goes to the log and to a ring of
- *   the last BB_RING records in RTC memory (bb_core.h), each with a revision and a "kept" flag for
- *   the tablet (/keep, kind bb.record, docs/antenna-state-contract.md).
- *
- * Crash PCs belong to the image named in the record (its ELF SHA-256 prefix): decode them with
- * tools/blackbox.py and that image's ELF.
+ * - Each boot adds how the previous one ended (power-on, panic, abort, watchdogs, brownout,
+ *   restart, deep sleep wake). Other parts add theirs with bb_event().
+ * - Once a second the supervisor checks GNSS and IMU data age, IMU temperature and free heap.
+ * - GET /blackbox (bench tool, tools/blackbox.py) shows the events and the counters.
  */
+#include <stdbool.h>
 #include <stdint.h>
 
 #include "esp_err.h"
 #include "esp_http_server.h"
 
 #include "bb_core.h"
+#include "bb_events.h"
 
 #define BLACKBOX_ROUTE "/blackbox"
 
-/* Where the snapshot reads the parts' state. Any pointer may be NULL (that part is not built). */
+/* Where the once-a-second check reads the parts' state. Any pointer may be NULL (not built). */
 typedef struct {
 	uint32_t (*gnss_sentences)(void); /* NMEA sentences from the module since boot */
 	uint32_t (*imu_samples)(void);    /* IMU samples since boot */
 	int16_t (*temp_c10)(void);        /* IMU temperature, 0.1 °C, BB_TEMP_NONE if not known */
-	uint32_t (*utc)(void);            /* GNSS UTC now, Unix seconds, 0 if not known */
-	uint32_t (*stream_clients)(void); /* /stream clients */
+	bool (*gnss_resting)(void);       /* the module is asleep or switching on purpose (power policy) */
+	bool (*imu_resting)(void);        /* the IMU is armed for motion wake or switching on purpose */
 } blackbox_sources_t;
 
 /*
- * At boot, right after reset_ctl_boot: records how the previous boot ended, logs it, and starts
- * this boot's RTC ring. Before any task that might crash.
+ * Early at boot, before Wi-Fi starts (the boot token needs the RNG's entropy source): opens the log
+ * (a new one with a new token after a power-on), starts the clock and records how the last boot
+ * ended. Before any task that might crash.
  */
 void blackbox_boot(void);
 
@@ -48,8 +46,20 @@ void blackbox_start(void);
 /* Once a second, from the supervisor task. */
 void blackbox_tick(uint32_t uptime_s);
 
-/* An event from another part (BB_EV_*), any task. */
-void blackbox_event(uint8_t code, uint8_t a, int16_t b);
+/* The boot token (/keep `boot`), 0 before blackbox_boot(). */
+uint32_t blackbox_boot_token(void);
 
-/* GET BLACKBOX_ROUTE: this boot, the records (newest first) and the ended boot's last minute. */
+/* Seconds since power-on (/keep `now` is this mod 65536): the clock of the events. */
+uint64_t blackbox_now_s(void);
+
+/* A copy of the log, for /keep. */
+void blackbox_log_copy(bb_log_t *out);
+
+/* The tablet kept every event up to seq (/keep ack). Ignored for a seq not kept. */
+void blackbox_events_ack(uint32_t seq);
+
+/* Events not kept by the tablet yet, and events dropped from a full ring since power-on. */
+void blackbox_events_counts(uint32_t *pending, uint32_t *dropped);
+
+/* GET BLACKBOX_ROUTE: the events not kept yet and the counters, as JSON. */
 esp_err_t blackbox_register_http_handlers(httpd_handle_t server);

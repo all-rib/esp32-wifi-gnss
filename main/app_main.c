@@ -26,11 +26,13 @@
 #include "gnss_fusion.h"
 #endif
 #include "http_stream.h"
+#include "keep.h"
 #include "log_stream.h"
 #include "ota_update.h"
 #include "reset_ctl.h"
 #include "supervisor.h"
 #include "power_save.h"
+#include "test_hooks.h"
 #include "wifi_ap.h"
 
 #ifdef GNSS_SERIAL_SELFTEST
@@ -101,15 +103,33 @@ static void log_chip_info(void)
 	ESP_LOGI(TAG, "min free heap: %" PRIu32 " bytes", esp_get_minimum_free_heap_size());
 }
 
-/* What the black box samples once a second. */
+/* The power policy put the module to sleep, or is switching it: not "GNSS silent". */
+static bool gnss_resting(void)
+{
+	gnss_power_status_t st;
+	gnss_power_status(&st);
+	return st.asleep || st.busy;
+}
+
+#if CONFIG_GNSS_FUSION
+/* The IMU is armed for motion wake (no samples) or switching: not "IMU silent". */
+static bool imu_resting(void)
+{
+	fusion_power_status_t st;
+	gnss_fusion_power_status(&st);
+	return st.busy || st.mode == FUSION_POWER_ARMED;
+}
+#endif
+
+/* What the black box checks once a second. */
 static const blackbox_sources_t BLACKBOX_SOURCES = {
 	.gnss_sentences = gnss_link_sentences,
+	.gnss_resting = gnss_resting,
 #if CONFIG_GNSS_FUSION
 	.imu_samples = gnss_fusion_imu_samples,
 	.temp_c10 = gnss_fusion_temp_c10,
-	.utc = gnss_fusion_utc,
+	.imu_resting = imu_resting,
 #endif
-	.stream_clients = generic_stream_clients,
 };
 
 void app_main(void)
@@ -137,20 +157,32 @@ void app_main(void)
 
 	/*
 	 * No NVS: the flash holds only firmware and OTA state. What must outlive a
-	 * reset is in RTC memory (reset record, black box, GNSS set, IMU mount);
-	 * the tablet keeps what must outlive a power-on.
+	 * reset is in RTC memory (reset record, event log, /keep items, GNSS set,
+	 * IMU mount); the tablet keeps what must outlive a power-on (/keep).
 	 *
+	 * The event log first (before Wi-Fi: the boot token needs the RNG's
+	 * entropy source): how the last boot ended, then this boot's events.
+	 */
+	blackbox_boot();
+	blackbox_set_sources(&BLACKBOX_SOURCES);
+	if (ota_update_confirmation_pending()) {
+		bb_event(BB_EV_OTA_RECEIVED);
+	}
+	keep_boot(); /* bound to the boot token */
+#if CONFIG_GNSS_FUSION
+	keep_register(KEEP_IMU_MOUNT, gnss_fusion_mount_restore); /* wanted after a power-on */
+#if CONFIG_POWER_TEST_HOOKS
+	test_hooks_set_mount(gnss_fusion_test_mount);
+#endif
+#endif
+
+	/*
 	 * Before any part starts: after a crash loop the reset controller keeps
 	 * the GNSS and/or fusion off, so the AP, HTTP, OTA and /log below stay
 	 * reachable whatever those parts do.
 	 */
 	reset_ctl_boot(APP_PARTS);
 	reset_ctl_set_starter(start_parts);
-	/* Right after: how the last boot ended (crash, watchdog, brownout, restart, deep sleep) and
-	 * the antenna's state just before, to the log and to RTC memory; then this boot's recording
-	 * starts. */
-	blackbox_boot();
-	blackbox_set_sources(&BLACKBOX_SOURCES);
 	power_save_init();
 
 	/*

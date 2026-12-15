@@ -13,6 +13,7 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 
+#include "bb_events.h"
 #include "rtc_seal.h"
 
 #define RESTART_LOG_FLUSH_MS 200
@@ -94,6 +95,9 @@ void reset_ctl_boot(uint8_t parts)
 		ESP_LOGE(TAG, "safe mode: %s off after a crash loop with this image%s; AP, HTTP, OTA and /log stay up; "
 			      "retry after %u s",
 			 rp_parts_name(r->off & parts), (r->off & ~off_before) ? " (just now)" : "", RP_STABLE_S);
+		if (r->off & ~off_before) {
+			bb_event(BB_EV_SAFE_MODE);
+		}
 	}
 }
 
